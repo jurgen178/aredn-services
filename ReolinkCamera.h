@@ -753,6 +753,11 @@ private:
     }
 
     index = activeBuffer_ == 0 ? 1 : 0;
+    // After clearing the active image, either buffer can be used if it has no readers.
+    if (activeBuffer_ < 0 && buffers_[index].readers != 0)
+    {
+      index = 1;
+    }
     if (buffers_[index].readers != 0)
     {
       xSemaphoreGive(snapshotMutex_);

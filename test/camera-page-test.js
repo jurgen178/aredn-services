@@ -23,9 +23,102 @@ function elapsedTimeFormatter(source, label) {
   return totalSeconds => vm.runInContext(`formatElapsedTime(${totalSeconds})`, context);
 }
 
+function testMapLabelLayout(source) {
+  const functionSource = source.match(/function layoutMapLabels\(\) \{[\s\S]*?\n    \}/);
+  assert.ok(functionSource, 'camera page must define layoutMapLabels');
+  const errors = [];
+  const makeElement = () => ({
+    style: {},
+    attributes: {},
+    setAttribute(name, value) { this.attributes[name] = value; }
+  });
+  const line = makeElement();
+  const badge = makeElement();
+  const marker = makeElement();
+  const label = Object.assign(makeElement(), {
+    textWidth: 20,
+    getComputedTextLength() { return this.textWidth * parseFloat(this.style.fontSize) / 2; },
+    getBBox() {
+      const width = this.getComputedTextLength();
+      const anchor = this.attributes['text-anchor'];
+      const offset = anchor === 'start' ? 0 : anchor === 'end' ? width : width / 2;
+      return { x: Number(this.attributes.x) - offset + 0.3, y: 20, width, height: 10 };
+    }
+  });
+  const children = {
+    '.map-place-line': line,
+    '.map-place-badge': badge,
+    '.map-place-dot': marker,
+    '.map-place-text': label
+  };
+  const place = {
+    dataset: { pointX: '10', pointY: '25', labelX: '50', labelY: '25' },
+    querySelector(selector) { return children[selector]; }
+  };
+  const mapLabels = {
+    viewBox: { baseVal: { x: 0, y: 0, width: 100, height: 75 } },
+    getBoundingClientRect() { return { width: 100 }; },
+    querySelectorAll() { return [place]; }
+  };
+  const context = vm.createContext({
+    mapLabels,
+    cameraCrop: { left: 0, top: 0, width: 100, height: 75 },
+    getComputedStyle() { return { fontSize: '2px' }; },
+    console: { error(message) { errors.push(message); } }
+  });
+  vm.runInContext(functionSource[0], context);
+  const layout = () => vm.runInContext('layoutMapLabels()', context);
+  const lineEnd = () => [line.attributes.x2, line.attributes.y2];
+  const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-9,
+    `expected ${actual} to be near ${expected}`);
+
+  layout();
+  near(lineEnd()[0], 39.9);
+  assert.equal(lineEnd()[1], 25, 'unspecified line side uses the nearest edge');
+  place.dataset.lineSide = 'right';
+  layout();
+  near(lineEnd()[0], 50);
+  near(badge.attributes.x + badge.attributes.width, 50);
+  assert.equal(lineEnd()[1], 25, 'right selects the right edge');
+  place.dataset.lineSide = 'left';
+  place.dataset.pointX = '90';
+  layout();
+  near(lineEnd()[0], 50);
+  near(badge.attributes.x, 50);
+  assert.equal(lineEnd()[1], 25, 'left overrides the nearest edge');
+  place.dataset.lineSide = 'middle';
+  place.dataset.pointY = '10';
+  layout();
+  assert.deepEqual(lineEnd(), [50, 19.75], 'middle selects the top edge when the point is above');
+  place.dataset.pointY = '50';
+  layout();
+  assert.deepEqual(lineEnd(), [50, 30.25], 'middle selects the bottom edge when the point is below');
+
+  place.dataset.lineSide = 'invalid';
+  layout();
+  assert.match(errors[0], /Invalid map label line side: invalid/);
+  place.dataset.labelX = '5';
+  label.textWidth = 200;
+  delete place.dataset.lineSide;
+  layout();
+  assert.equal(label.attributes['text-anchor'], 'start');
+  assert.ok(parseFloat(label.style.fontSize) < 2, 'oversized labels still shrink to fit');
+
+  place.dataset.lineSide = 'left';
+  place.dataset.labelX = '80';
+  layout();
+  near(badge.attributes.x, 80);
+  near(lineEnd()[0], 80);
+  assert.ok(badge.attributes.x + badge.attributes.width <= 100,
+    'explicitly anchored labels still shrink to fit');
+  layout();
+  near(badge.attributes.x, 80);
+}
+
 async function main() {
   const source = fs.readFileSync(path.join(__dirname, '..', 'CameraPage.h'), 'utf8');
   const setupSource = fs.readFileSync(path.join(__dirname, '..', 'CameraSetupPage.h'), 'utf8');
+  testMapLabelLayout(source);
   const formatters = [
     elapsedTimeFormatter(source, 'camera page'),
     elapsedTimeFormatter(setupSource, 'camera setup page')
@@ -39,11 +132,12 @@ async function main() {
   }
   const script = source.match(/<script>([\s\S]*?)<\/script>/)[1];
   const elements = new Map();
+  const documentListeners = new Map();
   const document = {
     hidden: false,
     visibilityState: 'visible',
     fullscreenEnabled: false,
-    addEventListener() {},
+    addEventListener(type, listener) { documentListeners.set(type, listener); },
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, element());
       return elements.get(id);
@@ -139,13 +233,20 @@ async function main() {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(vm.runInContext('currentVersion', context), 2);
   assert.match(elements.get('cameraStatus').textContent, /\(896x672\)/);
+  assert.equal(elements.get('captureDate').textContent, 'Controller time unavailable');
+  status.capture_epoch = 1735689600;
   await vm.runInContext('refreshCameraStatus()', context);
   assert.equal(imageRequests, 2, 'an unchanged version must not be downloaded again');
+  assert.equal(elements.get('captureDate').textContent, '1 Jan 2025');
+  assert.equal(elements.get('captureTime').textContent, '00:00:00');
 
   image = new Promise(resolve => { finishImage = resolve; });
   status.version = 3;
+  status.capture_epoch = 1735776000;
   await vm.runInContext('refreshCameraStatus()', context);
   assert.equal(imageRequests, 3);
+  assert.equal(elements.get('captureDate').textContent, '1 Jan 2025',
+    'a newer status must not change the date of the currently displayed image');
   fakeNow += 31000;
   status.image_available = false;
   status.status = 'not_configured';
@@ -275,6 +376,28 @@ async function main() {
   assert.equal(imageRequests, 9, 'a newer version must not wait for the retry backoff');
   assert.equal(vm.runInContext('currentVersion', context), 7);
   assert.equal(vm.runInContext('imageRetryDelayMs', context), 2000);
+
+  imageResponseFactory = partialResponse;
+  status.version = 8;
+  await vm.runInContext('refreshCameraStatus()', context);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(imageRequests, 10);
+  document.hidden = true;
+  document.visibilityState = 'hidden';
+  documentListeners.get('visibilitychange')();
+  assert.equal(vm.runInContext('imageRetryTimer', context), null);
+  statusFails = true;
+  document.hidden = false;
+  document.visibilityState = 'visible';
+  documentListeners.get('visibilitychange')();
+  await new Promise(resolve => setImmediate(resolve));
+  imageResponseFactory = () => ({
+    ok: true, blob: async () => new Blob(['image'], { type: 'image/jpeg' })
+  });
+  runTimer(2000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(imageRequests, 11, 'image retry resumes even when the status request fails');
+  assert.equal(vm.runInContext('currentVersion', context), 8);
   console.log('camera page tests passed');
 }
 
