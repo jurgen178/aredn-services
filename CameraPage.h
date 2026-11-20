@@ -97,7 +97,7 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
       position: relative;
       overflow: hidden;
       width: 100%;
-      aspect-ratio: 4 / 3;
+      aspect-ratio: var(--camera-crop-ratio, 4 / 3);
       display: grid;
       place-items: center;
       background-color: #192b2a;
@@ -355,8 +355,8 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
               Labels shrink automatically when horizontal space is limited.
             -->
             <g class="map-place"
-              data-point-x="660" data-point-y="1280"
-              data-label-x="180" data-label-y="1050"
+              data-point-x="760" data-point-y="1230"
+              data-label-x="230" data-label-y="1000"
               style="--marker-color: #f0a24b; --text-color: #fff;">
               <line class="map-place-line"></line>
               <rect class="map-place-badge"></rect>
@@ -364,8 +364,8 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
               <text class="map-place-text">Overlake Hospital</text>
             </g>
             <g class="map-place"
-              data-point-x="1252" data-point-y="867"
-              data-label-x="1340" data-label-y="700"
+              data-point-x="1320" data-point-y="867"
+              data-label-x="1340" data-label-y="640"
               data-line-side="left"
               style="--marker-color: #bc3228; --text-color: #fff;">
               <line class="map-place-line"></line>
@@ -374,7 +374,7 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
               <text class="map-place-text">Amazon Bellevue 600</text>
             </g>
             <g class="map-place"
-              data-point-x="1900" data-point-y="1300"
+              data-point-x="1930" data-point-y="1270"
               data-label-x="2300" data-label-y="1070"
               style="--marker-color: #55c7a5; --text-color: #fff;">
               <line class="map-place-line"></line>
@@ -437,6 +437,10 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
       width: 2560,
       height: 1400
     };
+    cameraFrame.style.setProperty(
+      '--camera-crop-ratio',
+      String(cameraCrop.width / cameraCrop.height)
+    );
     let screenshotInProgress = false;
     let currentVersion = 0;
     let currentImageUrl = '';
@@ -1051,7 +1055,6 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
       const imageWidth = 100 / width;
       const imageHeight = 100 / height;
 
-      cameraFrame.style.aspectRatio = `${cameraCrop.width * scaleX} / ${cameraCrop.height * scaleY}`;
       cameraFrame.style.setProperty(
         '--camera-crop-ratio',
         String(cameraCrop.width * scaleX / (cameraCrop.height * scaleY))

@@ -7,7 +7,7 @@ function element() {
   return {
     hidden: false,
     textContent: '',
-    style: { setProperty() {} },
+    style: { setProperty(name, value) { this[name] = value; } },
     classList: { toggle() {} },
     addEventListener() {},
     setAttribute() {},
@@ -199,6 +199,11 @@ async function main() {
     }
   });
   vm.runInContext(script, context);
+  assert.equal(
+    elements.get('cameraFrame').style['--camera-crop-ratio'],
+    String(vm.runInContext('cameraCrop.width / cameraCrop.height', context)),
+    'the initial camera frame ratio must follow the configured crop'
+  );
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(statusRequests, 1);
   assert.equal(imageRequests, 1);
