@@ -97,7 +97,7 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
       position: relative;
       overflow: hidden;
       width: 100%;
-      aspect-ratio: 4 / 3;
+      aspect-ratio: var(--camera-crop-ratio, 4 / 3);
       display: grid;
       place-items: center;
       background-color: #192b2a;
@@ -234,6 +234,7 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
       font-family: "Segoe UI", sans-serif;
       font-size: 2px;
       font-weight: 700;
+      dominant-baseline: middle;
     }
     .overlay-badge {
       position: absolute;
@@ -341,39 +342,54 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
         <div class="camera-content">
           <img id="cameraImage" class="camera-image" alt="Latest camera snapshot of Bellevue Downtown" hidden>
           <svg id="mapLabels" class="map-labels" viewBox="0 0 100 75" preserveAspectRatio="none" role="img" aria-label="Landmark labels">
-            <!-- Point and label coordinates are source-image pixels from the top-left. -->
+            <!--
+              To add a label, copy a map-place group below and change its text and values:
+              - point-x/y: marker position; label-x/y: label position.
+                Coordinates are pixels in the original image, measured from the top left.
+              - marker-color: marker and line color; text-color: label text color.
+              - Optional line-side: left, right or middle. Label-x is the selected
+                frame edge or center; middle connects at the top or bottom.
+              - Without line-side, text alignment and the nearest frame edge
+                (left, right, top center or bottom center) are chosen automatically.
+                The chosen edge can change with the display size.
+              Labels shrink automatically when horizontal space is limited.
+            -->
             <g class="map-place"
-              data-point-x="1040" data-point-y="1160"
-              data-label-x="850" data-label-y="1260"
+              data-point-x="760" data-point-y="1230"
+              data-label-x="230" data-label-y="1000"
               style="--marker-color: #f0a24b; --text-color: #fff;">
               <line class="map-place-line"></line>
-              <rect class="map-place-badge" rx="1.2"></rect>
-              <circle class="map-place-dot" r="0.9"></circle>
-              <text class="map-place-text" 
-                    text-anchor="middle" 
-                    dominant-baseline="middle">Overlake Hospital</text>
+              <rect class="map-place-badge"></rect>
+              <circle class="map-place-dot"></circle>
+              <text class="map-place-text">Overlake Hospital</text>
             </g>
             <g class="map-place"
-              data-point-x="1280" data-point-y="1180"
-              data-label-x="1460" data-label-y="1040"
+              data-point-x="1320" data-point-y="867"
+              data-label-x="1340" data-label-y="640"
+              data-line-side="left"
+              style="--marker-color: #bc3228; --text-color: #fff;">
+              <line class="map-place-line"></line>
+              <rect class="map-place-badge"></rect>
+              <circle class="map-place-dot"></circle>
+              <text class="map-place-text">Amazon Bellevue 600</text>
+            </g>
+            <g class="map-place"
+              data-point-x="1930" data-point-y="1270"
+              data-label-x="2300" data-label-y="1070"
               style="--marker-color: #55c7a5; --text-color: #fff;">
               <line class="map-place-line"></line>
-              <rect class="map-place-badge" rx="1.2"></rect>
-              <circle class="map-place-dot" r="0.9"></circle>
-              <text class="map-place-text"
-                    text-anchor="middle"
-                    dominant-baseline="middle">Seattle Childrens Urgent Care</text>
+              <rect class="map-place-badge"></rect>
+              <circle class="map-place-dot"></circle>
+              <text class="map-place-text">Seattle Childrens Urgent Care</text>
             </g>
             <g class="map-place"
-              data-point-x="930" data-point-y="990"
-              data-label-x="950" data-label-y="870"
+              data-point-x="680" data-point-y="600"
+              data-label-x="720" data-label-y="480"
               style="--marker-color: #3974f2; --text-color: #fff;">
               <line class="map-place-line"></line>
-              <rect class="map-place-badge" rx="1.2"></rect>
-              <circle class="map-place-dot" r="0.9"></circle>
-              <text class="map-place-text"
-                    text-anchor="middle"
-                    dominant-baseline="middle">Sea-Tac Northbound Flight Path</text>
+              <rect class="map-place-badge"></rect>
+              <circle class="map-place-dot"></circle>
+              <text class="map-place-text">Sea-Tac Northbound Flight Path</text>
             </g>
           </svg>
           <div id="cameraPlaceholder" class="camera-placeholder">
@@ -416,11 +432,15 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
     const cameraCrop = {
       sourceWidth: 2560,
       sourceHeight: 1920,
-      left: 704,
-      top: 640,
-      width: 1333,
-      height: 805
+      left: 0,
+      top: 320,
+      width: 2560,
+      height: 1400
     };
+    cameraFrame.style.setProperty(
+      '--camera-crop-ratio',
+      String(cameraCrop.width / cameraCrop.height)
+    );
     let screenshotInProgress = false;
     let currentVersion = 0;
     let currentImageUrl = '';
@@ -680,6 +700,25 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
       showCameraStatus();
     }
 
+    function updateCaptureTime(captureEpoch) {
+      const capturedAt = captureEpoch > 0 ? new Date(captureEpoch * 1000) : null;
+      captureDate.textContent = capturedAt
+        ? new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'UTC',
+          dateStyle: 'medium'
+        }).format(capturedAt)
+        : 'Controller time unavailable';
+      captureTime.textContent = capturedAt
+        ? new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'UTC',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hourCycle: 'h23'
+        }).format(capturedAt)
+        : '--:--:--';
+    }
+
     function layoutMapLabels() {
       const viewBox = mapLabels.viewBox.baseVal;
       const mapWidth = mapLabels.getBoundingClientRect().width;
@@ -710,11 +749,12 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
         label.setAttribute('y', labelSvgY);
         const leftSpace = labelSvgX - viewBox.x;
         const rightSpace = viewBox.x + viewBox.width - labelSvgX;
-        const textAnchor = leftSpace < rightSpace * 0.75
-          ? 'start'
-          : rightSpace < leftSpace * 0.75
-            ? 'end'
-            : 'middle';
+        const textAnchor = place.dataset.lineSide === 'left' ? 'start'
+          : place.dataset.lineSide === 'right' ? 'end'
+          : place.dataset.lineSide === 'middle' ? 'middle'
+          : leftSpace < rightSpace * 0.75 ? 'start'
+          : rightSpace < leftSpace * 0.75 ? 'end'
+          : 'middle';
         label.setAttribute('text-anchor', textAnchor);
         const availableWidth = textAnchor === 'start'
           ? rightSpace
@@ -738,9 +778,21 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
         line.setAttribute('x1', pointSvgX);
         line.setAttribute('y1', pointSvgY);
 
-        const bounds = label.getBBox();
         const paddingX = 0.4 * sizeScale;
         const paddingY = 0.25 * sizeScale;
+        let bounds = label.getBBox();
+        let anchorX;
+        if (place.dataset.lineSide === 'left') {
+          anchorX = bounds.x - paddingX;
+        } else if (place.dataset.lineSide === 'right') {
+          anchorX = bounds.x + bounds.width + paddingX;
+        } else if (place.dataset.lineSide === 'middle') {
+          anchorX = bounds.x + bounds.width / 2;
+        }
+        if (anchorX !== undefined) {
+          label.setAttribute('x', labelSvgX + labelSvgX - anchorX);
+          bounds = label.getBBox();
+        }
         badge.setAttribute('x', bounds.x - paddingX);
         badge.setAttribute('y', bounds.y - paddingY);
         badge.setAttribute('width', bounds.width + paddingX * 2);
@@ -761,8 +813,18 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
                   Math.hypot(nearest.x - pointSvgX, nearest.y - pointSvgY)
               ? candidate
               : nearest);
-        line.setAttribute('x2', nearestEdge.x);
-        line.setAttribute('y2', nearestEdge.y);
+        let lineEnd = nearestEdge;
+        if (place.dataset.lineSide === 'left') {
+          lineEnd = edgeCenters[0];
+        } else if (place.dataset.lineSide === 'right') {
+          lineEnd = edgeCenters[1];
+        } else if (place.dataset.lineSide === 'middle') {
+          lineEnd = pointSvgY < (top + bottom) / 2 ? edgeCenters[2] : edgeCenters[3];
+        } else if (place.dataset.lineSide !== undefined) {
+          console.error(`Invalid map label line side: ${place.dataset.lineSide}`);
+        }
+        line.setAttribute('x2', lineEnd.x);
+        line.setAttribute('y2', lineEnd.y);
       }
     }
 
@@ -896,7 +958,7 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
         .map-place-line { stroke: var(--marker-color, #f0a24b); stroke-width: 0.25; opacity: 0.9; }
         .map-place-badge { fill: rgb(9 19 20 / 82%); stroke: rgb(255 255 255 / 30%); stroke-width: 0.2; }
         .map-place-dot { fill: var(--marker-color, #f0a24b); stroke: #fff; stroke-width: 0.35; }
-        .map-place-text { fill: var(--text-color, #fff); stroke: rgb(8 18 19 / 90%); stroke-width: 0.65; stroke-linejoin: round; paint-order: stroke; font-family: "Segoe UI", sans-serif; font-size: 2px; font-weight: 700; }
+        .map-place-text { fill: var(--text-color, #fff); stroke: rgb(8 18 19 / 90%); stroke-width: 0.65; stroke-linejoin: round; paint-order: stroke; font-family: "Segoe UI", sans-serif; font-size: 2px; font-weight: 700; dominant-baseline: middle; }
       `;
       labelsSvg.insertBefore(style, labelsSvg.firstChild);
       const labelsBlob = new Blob(
@@ -993,7 +1055,6 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
       const imageWidth = 100 / width;
       const imageHeight = 100 / height;
 
-      cameraFrame.style.aspectRatio = `${cameraCrop.width * scaleX} / ${cameraCrop.height * scaleY}`;
       cameraFrame.style.setProperty(
         '--camera-crop-ratio',
         String(cameraCrop.width * scaleX / (cameraCrop.height * scaleY))
@@ -1110,22 +1171,7 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
         cameraPlaceholder.hidden = true;
         cameraOverlay.hidden = false;
         updateLabelsButton();
-        const capturedAt = captureEpoch > 0 ? new Date(captureEpoch * 1000) : null;
-        captureDate.textContent = capturedAt
-          ? new Intl.DateTimeFormat('en-GB', {
-            timeZone: 'UTC',
-            dateStyle: 'medium'
-          }).format(capturedAt)
-          : 'Controller time unavailable';
-        captureTime.textContent = capturedAt
-          ? new Intl.DateTimeFormat('en-GB', {
-            timeZone: 'UTC',
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-            hourCycle: 'h23'
-          }).format(capturedAt)
-          : '--:--:--';
+        updateCaptureTime(captureEpoch);
         if (previousImageUrl) URL.revokeObjectURL(previousImageUrl);
       } catch (error) {
         if (nextImageUrl) URL.revokeObjectURL(nextImageUrl);
@@ -1199,6 +1245,7 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
           );
           cameraActivity = 'Status unavailable; retrying.';
           showCameraStatus();
+          if (!imageRequestInProgress) scheduleImageRetry();
           return null;
         }
         if (requestToken !== statusRequestToken) {
@@ -1235,7 +1282,9 @@ static const char CAMERA_PAGE[] PROGMEM = R"AREDN_CAMERA(
           currentVersion = status.version;
           return status;
         }
-        if (status.version !== currentVersion) {
+        if (status.version === currentVersion && currentImageUrl && status.capture_epoch > 0) {
+          updateCaptureTime(status.capture_epoch);
+        } else if (status.version !== currentVersion) {
           if (imageRetryTimer !== null && status.version !== failedImageVersion) {
             // A newer image replaces the failed one, so do not wait for the backoff.
             clearImageRetry();

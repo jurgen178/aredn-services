@@ -381,6 +381,16 @@ public:
     return imageAvailable_.load(std::memory_order_acquire);
   }
 
+  bool lastImageTime(uint32_t& lastSuccessMs) const
+  {
+    if (!imageAvailable_.load(std::memory_order_acquire))
+    {
+      return false;
+    }
+    lastSuccessMs = lastSuccessMs_.load(std::memory_order_acquire);
+    return true;
+  }
+
   bool imageDimensions(uint16_t& width, uint16_t& height) const
   {
     const uint32_t dimensions = imageDimensions_.load(std::memory_order_acquire);
@@ -743,6 +753,11 @@ private:
     }
 
     index = activeBuffer_ == 0 ? 1 : 0;
+    // After clearing the active image, either buffer can be used if it has no readers.
+    if (activeBuffer_ < 0 && buffers_[index].readers != 0)
+    {
+      index = 1;
+    }
     if (buffers_[index].readers != 0)
     {
       xSemaphoreGive(snapshotMutex_);
