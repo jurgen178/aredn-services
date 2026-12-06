@@ -301,7 +301,9 @@ void printDisplayUtf8Characters(const char* value, size_t maxCharacters)
   {
     if (*current < 0x80)
     {
-      display.write(*current++);
+      // Control characters (e.g. newlines) would add extra lines and push text off the screen.
+      display.write(*current < 0x20 ? ' ' : *current);
+      ++current;
       continue;
     }
     display.write('?');
@@ -460,8 +462,8 @@ void drawBoardDisplay()
       printDisplayUtf8Ellipsis(latestMessage.name, 21);
       display.println();
       display.setCursor(0, 28);
-      printDisplayUtf8(latestMessage.text);
-      display.println();
+      // Four 21-character lines fit between y=28 and the bottom edge; longer text is truncated.
+      printDisplayUtf8Ellipsis(latestMessage.text, 84);
     }
   }
   else
