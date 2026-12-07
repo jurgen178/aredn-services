@@ -1,0 +1,207 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const source = fs.readFileSync(path.join(__dirname, '..', 'BoardPage.h'), 'utf8');
+const fullScript = source.match(/<script>([\s\S]*?)<\/script>/)[1];
+const startup = fullScript.lastIndexOf('    refreshAdminState();');
+assert.ok(startup > 0, 'board startup exists');
+const script = fullScript.slice(0, startup);
+
+function makeElement(tag) {
+  return {
+    tag, children: [], handlers: {}, value: '', hidden: false, disabled: false,
+    textContent: '', files: [], selectionStart: 0, selectionEnd: 0,
+    classList: { toggle() {}, add() {}, remove() {} },
+    append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; },
+    querySelectorAll(selector) {
+      return selector === 'button'
+        ? this.children.flatMap(child => child.children.filter(item => item.tag === 'button'))
+        : [];
+    },
+    addEventListener(type, handler) { this.handlers[type] = handler; },
+    dispatchEvent(event) { if (this.handlers[event.type]) this.handlers[event.type](event); },
+    setRangeText(text, start, end) {
+      this.value = this.value.slice(0, start) + text + this.value.slice(end);
+      this.selectionStart = this.selectionEnd = start + text.length;
+    },
+    setAttribute(name, value) { this[name] = value; }, removeAttribute(name) { delete this[name]; }, focus() {},
+    showModal() { this.open = true; }, close() { this.open = false; },
+    getContext() { return { fillRect() {}, drawImage() {} }; },
+    toBlob(callback) { callback(new Blob(['jpeg'], { type: 'image/jpeg' })); }
+  };
+}
+
+async function main() {
+  const elements = new Map();
+  const element = id => {
+    if (!elements.has(id)) elements.set(id, makeElement(id));
+    return elements.get(id);
+  };
+  element('attachmentControls').hidden = true;
+  const requests = [];
+  let mounted = false;
+  let confirmResize = true;
+  let nextId = 0;
+  let overrideFetch = null;
+  let decodeFailure = false;
+  const context = vm.createContext({
+    document: {
+      getElementById: element,
+      createElement: makeElement,
+      createTextNode: text => ({ tag: '#text', textContent: text }),
+      createDocumentFragment: () => makeElement('#fragment'),
+      addEventListener() {}
+    },
+    window: { confirm: () => confirmResize, setTimeout() {} },
+    crypto: { getRandomValues(bytes) { bytes.fill(++nextId); return bytes; } },
+    createImageBitmap: async () => {
+      if (decodeFailure) throw new Error('decode failed');
+      return { width: 2000, height: 1000, close() {} };
+    },
+    fetch: async (url, options) => {
+      requests.push({ url, options });
+      if (overrideFetch) return overrideFetch(url, options);
+      if (url.endsWith('/attachments/status'))
+        return { ok: true, json: async () => ({ mounted_at_startup: mounted, available: mounted }) };
+      return { ok: true, status: 201, json: async () => ({ uploaded: true }) };
+    },
+    console, Blob, Uint8Array, TextEncoder, URLSearchParams, Date, Math,
+    Event: class { constructor(type) { this.type = type; } },
+    performance: { now: () => 0 }
+  });
+  vm.runInContext(script, context);
+  const run = text => vm.runInContext(text, context);
+  await run('refreshAttachmentAvailability()');
+  assert.equal(element('attachmentControls').hidden, true, 'no card hides attachment controls');
+  mounted = true;
+  await run('refreshAttachmentAvailability()');
+  assert.equal(element('attachmentControls').hidden, false);
+
+  const input = element('attachmentFiles');
+  input.files = [{ name: 'photo.png', type: 'image/png', size: 2 * 1024 * 1024 }];
+  await input.handlers.change();
+  assert.equal(run('selectedAttachments.length'), 1);
+  assert.equal(run('selectedAttachments[0].file.type'), 'image/jpeg');
+  assert.equal(run('selectedAttachments[0].preview.size'), 4);
+  const id = run('selectedAttachments[0].id');
+  const row = element('attachmentList').children[0];
+  row.children[1].handlers.click();
+  assert.match(element('messageText').value, new RegExp(`!\\[photo.jpg\\]\\(attachment:${id}\\)`));
+  assert.equal(run('textWithAttachments()'), element('messageText').value);
+  await run('uploadAttachments()');
+  assert.equal(requests.filter(request => request.url.includes('/upload?')).length, 2);
+  await run('uploadAttachments()');
+  assert.equal(requests.filter(request => request.url.includes('/upload?')).length, 2,
+    'successful uploads are not repeated on retry');
+
+  const fragment = run(`renderMarkdown("![photo](attachment:${id})", 1)`);
+  const button = fragment.children[0].children[0];
+  assert.equal(button.tag, 'button');
+  assert.match(button.children[0].src, /preview=1/);
+  assert.equal(fragment.children[0].children.length, 1, 'images do not have a separate download link');
+  assert.equal(button['aria-expanded'], 'false');
+  button.handlers.click();
+  assert.match(button.children[0].src, /image=1/);
+  assert.equal(button['aria-expanded'], 'true');
+  assert.match(button.className, /expanded/);
+  const refreshed = run(`renderMarkdown("![photo](attachment:${id})", 1)`).children[0].children[0];
+  assert.match(refreshed.children[0].src, /image=1/, 'expanded image stays open on refresh');
+  const otherMessage = run(`renderMarkdown("![photo](attachment:${id})", 2)`).children[0].children[0];
+  assert.match(otherMessage.children[0].src, /preview=1/, 'other messages remain collapsed');
+  refreshed.children[0].handlers.error();
+  assert.match(refreshed.children[0].alt, /image unavailable/);
+  refreshed.handlers.click();
+  assert.match(refreshed.children[0].src, /preview=1/);
+  assert.equal(refreshed['aria-expanded'], 'false');
+  assert.equal(refreshed.children[0].alt, 'photo');
+  const collapsed = run(`renderMarkdown("![photo](attachment:${id})", 1)`).children[0].children[0];
+  assert.match(collapsed.children[0].src, /preview=1/, 'collapsed state survives refresh');
+  const fileFragment = run(`renderMarkdown("[notes.pdf](attachment:${id})")`);
+  const fileLink = fileFragment.children[0].children[0];
+  assert.equal(fileLink.tag, 'a');
+  assert.match(fileLink.href, /\/attachments\/file\?id=/);
+  assert.equal(fileLink.download, 'notes.pdf');
+
+  await row.children[2].handlers.click();
+  assert.equal(run('selectedAttachments.length'), 0);
+  assert.equal(element('messageText').value, '');
+  assert.ok(requests.some(request => request.options?.method === 'DELETE'));
+
+  confirmResize = false;
+  input.files = [{ name: 'too-big.jpg', type: 'image/jpeg', size: 1024 * 1024 + 1 }];
+  await input.handlers.change();
+  assert.equal(run('selectedAttachments.length'), 0);
+  assert.match(element('formStatus').textContent, /1 MiB/);
+
+  const original = { name: 'original.png', type: 'image/png', size: 1000 };
+  input.files = [original, { name: 'notes.pdf', type: 'application/pdf', size: 100 }];
+  await input.handlers.change();
+  assert.equal(run('selectedAttachments.length'), 2);
+  assert.strictEqual(run('selectedAttachments[0].file'), original, 'original choice preserves the file');
+  assert.equal(run('selectedAttachments[1].image'), false);
+  assert.match(run('textWithAttachments()'), /\[notes.pdf\]\(attachment:/);
+  input.files = [
+    { name: 'one.txt', type: 'text/plain', size: 2 },
+    { name: 'two.txt', type: 'text/plain', size: 2 },
+    { name: 'three.txt', type: 'text/plain', size: 2 }
+  ];
+  await input.handlers.change();
+  assert.equal(run('selectedAttachments.length'), 2);
+  assert.match(element('formStatus').textContent, /at most 4/);
+
+  const editPromise = run(`openEditDialog({
+    u: 'N0CALL', m: '![photo](attachment:${id})', p: 'green'
+  })`);
+  assert.equal(run('editAttachments.length'), 1);
+  element('editAttachmentFiles').files = [{ name: 'new.txt', type: 'text/plain', size: 12 }];
+  await element('editAttachmentFiles').handlers.change();
+  assert.equal(run('editAttachments.length'), 2);
+  await element('editForm').handlers.submit({ preventDefault() {} });
+  const edited = await editPromise;
+  assert.match(edited.text, /!\[photo\]\(attachment:/);
+  assert.match(edited.text, /\[new.txt\]\(attachment:/);
+
+  run(`selectedAttachments = [{
+    id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', name: 'retry.txt',
+    file: new Blob(['abc']), preview: null, image: false
+  }]`);
+  let attempts = 0;
+  overrideFetch = async url => {
+    if (url.includes('/upload?')) {
+      if (attempts++ === 0) throw new Error('connection lost');
+      return { ok: false, status: 409 };
+    }
+    if (url.includes('/staged?'))
+      return { ok: true, json: async () => ({ size: 3 }) };
+    throw new Error('unexpected request');
+  };
+  await assert.rejects(run('uploadAttachments()'), /Upload status unknown/);
+  await run('uploadAttachments()');
+  assert.equal(run('selectedAttachments[0].dataUploaded'), true);
+  overrideFetch = null;
+
+  run('selectedAttachments = []');
+  decodeFailure = true;
+  confirmResize = true;
+  input.files = [{ name: 'broken.png', type: 'image/png', size: 12 }];
+  await input.handlers.change();
+  assert.equal(run('selectedAttachments.length'), 1);
+  assert.equal(run('selectedAttachments[0].image'), false, 'unrenderable images can be attached as files');
+  decodeFailure = false;
+  run('selectedAttachments = []');
+  input.files = [{ name: 'empty.txt', type: 'text/plain', size: 0 }];
+  await input.handlers.change();
+  assert.equal(run('selectedAttachments.length'), 1, 'empty files are supported');
+
+  mounted = false;
+  await run('refreshAttachmentAvailability()');
+  assert.equal(element('editAttachmentControls').hidden, true);
+  const unavailable = run(`renderMarkdown("[file](attachment:${id})")`);
+  assert.match(unavailable.children[0].children[0].textContent, /unavailable/);
+  console.log('Board attachment UI tests passed.');
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -376,6 +376,14 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     .message-text li { padding-left: 3px; }
     .message-text code { padding: 1px 4px; border-radius: 3px; color: var(--green); background: var(--green-light); font: 0.9em ui-monospace, SFMono-Regular, Consolas, monospace; }
     .message-text a { color: var(--green); }
+    .attachment-list { display: grid; gap: 8px; margin: 10px 0; }
+    .attachment-item { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .attachment-item span { flex: 1 1 130px; overflow-wrap: anywhere; }
+    .attachment-item button { min-height: 34px; padding: 0 10px; }
+    .attachment-preview { display: inline-block; max-width: 180px; padding: 0; background: transparent; vertical-align: middle; }
+    .attachment-preview img { display: block; max-width: 100%; max-height: 150px; }
+    .attachment-preview.expanded { max-width: 100%; }
+    .attachment-preview.expanded img { max-height: none; }
 
     .message-admin-actions {
       display: flex;
@@ -572,9 +580,15 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         <option value="orange">Orange · important</option>
         <option value="red">Red · urgent</option>
       </select>
+      <div id="editAttachmentControls" hidden>
+        <label for="editAttachmentFiles">Attachments (up to 4, 1 MiB each)</label>
+        <input id="editAttachmentFiles" type="file" multiple>
+        <div id="editAttachmentList" class="attachment-list"></div>
+      </div>
+      <p id="editAttachmentStatus" class="form-status" role="status"></p>
       <div class="edit-dialog-actions">
         <button id="editCancelButton" class="admin-secondary" type="button">Cancel</button>
-        <button type="submit">Save</button>
+        <button id="editSaveButton" type="submit">Save</button>
       </div>
     </form>
   </div>
@@ -633,6 +647,12 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           <option value="red">Red · urgent</option>
         </select>
         <p class="admin-note">Optional formatting: <code># heading</code>, <code>**bold**</code>, <code>*italic*</code>, <code>- list</code></p>
+
+        <div id="attachmentControls" hidden>
+          <label for="attachmentFiles">Attachments (up to 4, 1 MiB each)</label>
+          <input id="attachmentFiles" type="file" multiple>
+          <div id="attachmentList" class="attachment-list"></div>
+        </div>
 
         <button id="sendButton" class="send-button" type="submit">
           <span id="sendSpinner" class="spinner" aria-hidden="true" hidden></span>
@@ -698,6 +718,9 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     const authorInput = document.getElementById('author');
     const messageInput = document.getElementById('messageText');
     const messagePriorityInput = document.getElementById('messagePriority');
+    const attachmentControls = document.getElementById('attachmentControls');
+    const attachmentFiles = document.getElementById('attachmentFiles');
+    const attachmentList = document.getElementById('attachmentList');
     const sendButton = document.getElementById('sendButton');
     const sendSpinner = document.getElementById('sendSpinner');
     const sendLabel = document.getElementById('sendLabel');
@@ -736,6 +759,11 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     const editText = document.getElementById('editText');
     const editPriority = document.getElementById('editPriority');
     const editCancelButton = document.getElementById('editCancelButton');
+    const editSaveButton = document.getElementById('editSaveButton');
+    const editAttachmentControls = document.getElementById('editAttachmentControls');
+    const editAttachmentFiles = document.getElementById('editAttachmentFiles');
+    const editAttachmentList = document.getElementById('editAttachmentList');
+    const editAttachmentStatus = document.getElementById('editAttachmentStatus');
 
     let acceptedId = null;
     let retryCount = 0;
@@ -761,6 +789,12 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     let searchActive = false;
     let searchTerm = '';
     let selectedPriority = 'all';
+    let selectedAttachments = [];
+    let editAttachments = [];
+    let attachmentStorageAvailable = false;
+    const expandedAttachments = new Set();
+    const MAX_ATTACHMENT_SIZE = 1024 * 1024;
+    const MAX_ATTACHMENTS = 4;
     let editDialogResolve = null;
     const POLL_INTERVAL_MS = 30000;
     const POLL_JITTER_MS = 3000;
@@ -853,6 +887,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
 
     async function exportMessages(event) {
       event.preventDefault();
+      if (!window.confirm('The JSON export contains message text only, not attachment files. Continue?')) return;
       showOperationDialog('Exporting messages', 'The board is preparing the complete message archive.');
       try {
         const messages = [];
@@ -934,6 +969,8 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       authorInput.disabled = busy;
       messageInput.disabled = busy;
       messagePriorityInput.disabled = busy;
+      attachmentFiles.disabled = busy;
+      for (const button of attachmentList.querySelectorAll('button')) button.disabled = busy;
       sendSpinner.hidden = !busy;
       sendButtonLabel = label;
       sendLabel.textContent = sendButtonLabel;
@@ -942,6 +979,214 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     function setFormStatus(text, isError = false) {
       formStatus.textContent = text;
       formStatus.classList.toggle('error', isError);
+    }
+
+    function attachmentId() {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      return [...bytes].map(value => value.toString(16).padStart(2, '0')).join('');
+    }
+
+    function attachmentLabel(name) {
+      const safe = name.replace(/[\[\]()\/\\\x00-\x1f\x7f]/g, '_');
+      const extensionMatch = safe.match(/(\.[^.]{1,10})$/);
+      const extension = extensionMatch === null ? '' : extensionMatch[1];
+      const characters = Array.from(safe);
+      if (characters.length <= 64) return safe || 'Attachment';
+      return characters.slice(0, 64 - Array.from(extension).length).join('') + extension;
+    }
+
+    function attachmentMarker(attachment) {
+      return `${attachment.image ? '!' : ''}[${attachmentLabel(attachment.name)}](attachment:${attachment.id})`;
+    }
+
+    function attachmentUrl(id, part = '') {
+      return `${API_BASE}/attachments/file?id=${id}${part ? `&${part}=1` : ''}`;
+    }
+
+    function renderAttachmentSelection(attachments = selectedAttachments,
+                                       list = attachmentList, input = messageInput) {
+      list.replaceChildren();
+      for (const attachment of attachments) {
+        const row = document.createElement('div');
+        row.className = 'attachment-item';
+        const label = document.createElement('span');
+        label.textContent = attachment.file
+          ? `${attachment.name} (${Math.ceil(attachment.file.size / 1024)} KiB)`
+          : attachment.name;
+        row.append(label);
+        if (attachment.image) {
+          const insert = document.createElement('button');
+          insert.type = 'button';
+          insert.textContent = 'Insert image at cursor';
+          insert.addEventListener('click', () => {
+            const start = input.selectionStart;
+            const end = input.selectionEnd;
+            input.setRangeText(attachmentMarker(attachment), start, end, 'end');
+            input.dispatchEvent(new Event('input'));
+            input.focus();
+          });
+          row.append(insert);
+        }
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = 'Remove';
+        remove.addEventListener('click', async () => {
+          attachments.splice(attachments.indexOf(attachment), 1);
+          const marker = new RegExp(`!?\\[[^\\]\\n]*\\]\\(attachment:${attachment.id}\\)`, 'g');
+          input.value = input.value.replace(marker, '');
+          input.dispatchEvent(new Event('input'));
+          renderAttachmentSelection(attachments, list, input);
+          if (attachment.dataUploaded || attachment.previewUploaded ||
+              attachment.dataUploadedUncertain || attachment.previewUploadedUncertain) {
+            try {
+              const response = await fetch(`${API_BASE}/attachments/staged?id=${attachment.id}`,
+                { method: 'DELETE' });
+              if (!response.ok) throw new Error('Could not discard staged attachment');
+            } catch (error) {
+              setFormStatus('Could not remove the temporary attachment; it will be cleaned up on restart.', true);
+            }
+          }
+        });
+        row.append(remove);
+        list.append(row);
+      }
+    }
+
+    async function encodeImage(bitmap, maxDimension, maxBytes) {
+      let scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
+      for (let attempt = 0; attempt < 8; ++attempt) {
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error('Image processing is unavailable');
+        context.fillStyle = '#fff';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.72));
+        if (!blob) throw new Error('Could not encode image');
+        if (blob.size <= maxBytes) return blob;
+        scale *= 0.7;
+      }
+      throw new Error('Image cannot be made small enough');
+    }
+
+    async function addAttachmentFiles(files, attachments) {
+      if (files.length + attachments.length > MAX_ATTACHMENTS)
+        throw new Error('Select at most 4 attachments.');
+      for (const file of files) {
+        let image = ['image/jpeg', 'image/png', 'image/webp'].includes(file.type);
+        let data = file;
+        let name = file.name;
+        let preview = null;
+        if (image) {
+          const resize = window.confirm(
+            `Resize "${file.name}" before upload? OK: smaller JPEG (transparency becomes white). Cancel: keep original.`);
+          try {
+            const bitmap = await createImageBitmap(file);
+            try {
+              preview = await encodeImage(bitmap, 200, 32 * 1024);
+              if (resize) {
+                data = await encodeImage(bitmap, 1280, 200 * 1024);
+                name = file.name.replace(/\.[^.]*$/, '') + '.jpg';
+              }
+            } finally {
+              bitmap.close();
+            }
+          } catch (error) {
+            if (!window.confirm(`Could not prepare an image preview for "${file.name}". Attach it as a file instead?`))
+              throw error;
+            image = false;
+            data = file;
+            name = file.name;
+            preview = null;
+          }
+        }
+        if (data.size > MAX_ATTACHMENT_SIZE) {
+          throw new Error(`${file.name}: file must be at most 1 MiB.`);
+        }
+        attachments.push({
+          id: attachmentId(), name, file: data, preview, image,
+          dataUploaded: false, previewUploaded: false
+        });
+      }
+    }
+
+    attachmentFiles.addEventListener('change', async () => {
+      const files = [...attachmentFiles.files];
+      attachmentFiles.value = '';
+      setBusy(true, 'Preparing files');
+      try {
+        await addAttachmentFiles(files, selectedAttachments);
+        renderAttachmentSelection();
+        setFormStatus('');
+      } catch (error) {
+        renderAttachmentSelection();
+        setFormStatus(error.message || 'Could not prepare attachment.', true);
+      } finally {
+        setBusy(false, 'Post message');
+      }
+    });
+
+    async function uploadAttachments(attachments = selectedAttachments, progress = setFormStatus) {
+      for (const attachment of attachments) {
+        for (const part of ['data', 'preview']) {
+          const blob = part === 'data' ? attachment.file : attachment.preview;
+          const flag = part === 'data' ? 'dataUploaded' : 'previewUploaded';
+          if (!blob || attachment[flag]) continue;
+          progress(`Uploading ${attachment.name}${part === 'preview' ? ' preview' : ''}...`);
+          let response;
+          try {
+            response = await fetch(
+              `${API_BASE}/attachments/upload?id=${attachment.id}&part=${part}`,
+              { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
+          } catch (error) {
+            attachment[`${flag}Uncertain`] = true;
+            throw new Error('Upload status unknown. Retry to check the stored file.');
+          }
+          if (response.status === 409 && attachment[`${flag}Uncertain`]) {
+            const check = await fetch(`${API_BASE}/attachments/staged?id=${attachment.id}&part=${part}`,
+              { cache: 'no-store' });
+            if (check.ok && (await check.json()).size === blob.size) {
+              attachment[flag] = true;
+              attachment[`${flag}Uncertain`] = false;
+              continue;
+            }
+          }
+          if (!response.ok) {
+            const detail = await response.json().catch(() => ({}));
+            throw new Error(`Upload failed: ${detail.error || response.status}`);
+          }
+          attachment[flag] = true;
+          attachment[`${flag}Uncertain`] = false;
+        }
+      }
+    }
+
+    function textWithAttachments(input = messageInput, attachments = selectedAttachments) {
+      let text = input.value.trim();
+      for (const attachment of attachments) {
+        if (!text.includes(`(attachment:${attachment.id})`)) {
+          text += `\n\n${attachmentMarker(attachment)}`;
+        }
+      }
+      return text;
+    }
+
+    async function refreshAttachmentAvailability() {
+      try {
+        const response = await fetch(`${API_BASE}/attachments/status`, { cache: 'no-store' });
+        if (!response.ok) throw new Error('SD status unavailable');
+        const status = await response.json();
+        attachmentStorageAvailable = status.available === true;
+      } catch (error) {
+        console.error('Could not check attachment storage:', error);
+        attachmentStorageAvailable = false;
+      }
+      attachmentControls.hidden = !attachmentStorageAvailable;
+      editAttachmentControls.hidden = !attachmentStorageAvailable;
+      renderMessages(loadedMessages);
     }
 
     function setAdminState(authenticated, statusText = '') {
@@ -1020,8 +1265,8 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       return localDate.toISOString().slice(0, 16);
     }
 
-    function appendMarkdownInline(parent, source) {
-      const tokenPattern = /(\*\*[^*\n]+\*\*|\*[^*\n]+\*|`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<]+)/g;
+    function appendMarkdownInline(parent, source, imageState) {
+      const tokenPattern = /(!?\[[^\]\n]*\]\(attachment:[0-9a-f]{32}\)|\*\*[^*\n]+\*\*|\*[^*\n]+\*|`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<]+)/g;
       let position = 0;
       for (const match of source.matchAll(tokenPattern)) {
         const token = match[0];
@@ -1029,7 +1274,47 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         if (start > position) {
           parent.append(document.createTextNode(source.slice(position, start)));
         }
-        if (token.startsWith('**') && token.endsWith('**')) {
+        const attachment = token.match(/^(!?)\[([^\]\n]*)\]\(attachment:([0-9a-f]{32})\)$/);
+        if (attachment !== null) {
+          const label = attachment[2] || 'Attachment';
+          if (!attachmentStorageAvailable) {
+            const unavailable = document.createElement('span');
+            unavailable.textContent = `${label} (SD attachment unavailable)`;
+            parent.append(unavailable);
+          } else if (attachment[1]) {
+            const key = `${imageState.messageId}:${imageState.index++}:${attachment[3]}`;
+            const button = document.createElement('button');
+            button.type = 'button';
+            const image = document.createElement('img');
+            image.loading = 'lazy';
+            let expanded = expandedAttachments.has(key);
+            function updateImage() {
+              button.className = expanded ? 'attachment-preview expanded' : 'attachment-preview';
+              button.title = `${expanded ? 'Collapse' : 'Expand'} ${label}`;
+              button.setAttribute('aria-expanded', String(expanded));
+              image.alt = label;
+              image.src = attachmentUrl(attachment[3], expanded ? 'image' : 'preview');
+            }
+            image.addEventListener('error', () => {
+              image.alt = `${label} (${expanded ? 'image' : 'preview'} unavailable)`;
+            });
+            updateImage();
+            button.append(image);
+            button.addEventListener('click', () => {
+              expanded = !expanded;
+              if (expanded) expandedAttachments.add(key);
+              else expandedAttachments.delete(key);
+              updateImage();
+            });
+            parent.append(button);
+          } else {
+            const link = document.createElement('a');
+            link.href = attachmentUrl(attachment[3]);
+            link.download = label;
+            link.textContent = label;
+            parent.append(link);
+          }
+        } else if (token.startsWith('**') && token.endsWith('**')) {
           const element = document.createElement('strong');
           element.textContent = token.slice(2, -2);
           parent.append(element);
@@ -1058,9 +1343,10 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       }
     }
 
-    function renderMarkdown(source) {
+    function renderMarkdown(source, messageId = '') {
       const fragment = document.createDocumentFragment();
       const lines = source.replace(/\r\n?/g, '\n').split('\n');
+      const imageState = { messageId, index: 0 };
       let paragraph = null;
       let list = null;
 
@@ -1079,7 +1365,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           finishParagraph();
           finishList();
           const heading = document.createElement(`h${headingMatch[1].length}`);
-          appendMarkdownInline(heading, headingMatch[2]);
+          appendMarkdownInline(heading, headingMatch[2], imageState);
           fragment.append(heading);
         } else if (listMatch !== null) {
           finishParagraph();
@@ -1088,7 +1374,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             fragment.append(list);
           }
           const item = document.createElement('li');
-          appendMarkdownInline(item, listMatch[1]);
+          appendMarkdownInline(item, listMatch[1], imageState);
           list.append(item);
         } else if (line.trim() === '') {
           finishParagraph();
@@ -1101,7 +1387,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           } else {
             paragraph.append(document.createElement('br'));
           }
-          appendMarkdownInline(paragraph, line);
+          appendMarkdownInline(paragraph, line, imageState);
         }
       }
       return fragment;
@@ -1137,7 +1423,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
 
         const text = document.createElement('div');
         text.className = 'message-text';
-        text.append(renderMarkdown(message.m));
+        text.append(renderMarkdown(message.m, message.i));
         article.append(meta, text);
         if (adminAuthenticated) {
           const actions = document.createElement('div');
@@ -1190,10 +1476,49 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       }
     }
 
+    function attachmentsInText(text) {
+      const attachments = [];
+      const pattern = /(!?)\[([^\]\n]*)\]\(attachment:([0-9a-f]{32})\)/g;
+      for (const match of text.matchAll(pattern)) {
+        if (!attachments.some(attachment => attachment.id === match[3])) {
+          attachments.push({ id: match[3], name: match[2], image: match[1] === '!' });
+        }
+      }
+      return attachments;
+    }
+
+    function setEditBusy(busy) {
+      editName.disabled = busy;
+      editText.disabled = busy;
+      editPriority.disabled = busy;
+      editAttachmentFiles.disabled = busy;
+      editSaveButton.disabled = busy;
+      editCancelButton.disabled = busy;
+      for (const button of editAttachmentList.querySelectorAll('button')) button.disabled = busy;
+    }
+
+    editAttachmentFiles.addEventListener('change', async () => {
+      const files = [...editAttachmentFiles.files];
+      editAttachmentFiles.value = '';
+      setEditBusy(true);
+      try {
+        await addAttachmentFiles(files, editAttachments);
+        editAttachmentStatus.textContent = '';
+      } catch (error) {
+        editAttachmentStatus.textContent = error.message || 'Could not prepare attachment.';
+      } finally {
+        renderAttachmentSelection(editAttachments, editAttachmentList, editText);
+        setEditBusy(false);
+      }
+    });
+
     function openEditDialog(message) {
       editName.value = message.u;
       editText.value = message.m;
       editPriority.value = message.p || 'green';
+      editAttachments = attachmentsInText(message.m);
+      editAttachmentStatus.textContent = '';
+      renderAttachmentSelection(editAttachments, editAttachmentList, editText);
       editDialog.hidden = false;
       editName.focus();
       return new Promise((resolve) => {
@@ -1261,16 +1586,38 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       }
     }
 
-    editForm.addEventListener('submit', (event) => {
+    editForm.addEventListener('submit', async (event) => {
       event.preventDefault();
-      closeEditDialog({
-        name: editName.value,
-        text: editText.value,
-        priority: editPriority.value
-      });
+      const text = textWithAttachments(editText, editAttachments);
+      if (new TextEncoder().encode(text).length > 1024) {
+        editAttachmentStatus.textContent = 'Message and attachment references exceed 1024 UTF-8 bytes.';
+        return;
+      }
+      setEditBusy(true);
+      try {
+        await uploadAttachments(editAttachments, message => editAttachmentStatus.textContent = message);
+        closeEditDialog({ name: editName.value, text, priority: editPriority.value });
+      } catch (error) {
+        editAttachmentStatus.textContent = error.message || 'Could not upload attachment.';
+      } finally {
+        setEditBusy(false);
+      }
     });
 
-    editCancelButton.addEventListener('click', () => closeEditDialog(null));
+    editCancelButton.addEventListener('click', async () => {
+      for (const attachment of editAttachments) {
+        if (!attachment.dataUploaded && !attachment.previewUploaded &&
+            !attachment.dataUploadedUncertain && !attachment.previewUploadedUncertain) continue;
+        try {
+          const response = await fetch(`${API_BASE}/attachments/staged?id=${attachment.id}`,
+            { method: 'DELETE' });
+          if (!response.ok) throw new Error('Discard failed');
+        } catch (error) {
+          setAdminError('Could not remove a temporary attachment; it will be cleaned up on restart.');
+        }
+      }
+      closeEditDialog(null);
+    });
 
     async function deleteMessage(id) {
       if (!window.confirm('Delete this message?')) return;
@@ -1400,6 +1747,8 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           acceptedId = null;
           clearTimeout(retryTimer);
           form.reset();
+          selectedAttachments = [];
+          renderAttachmentSelection();
           document.getElementById('characterCount').textContent = '0 / 1024';
           setBusy(false, 'Post message');
           setFormStatus('Your message is now on the board.');
@@ -1448,12 +1797,19 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
 
     async function submitMessage() {
       try {
+        const text = textWithAttachments();
+        if (new TextEncoder().encode(text).length > 1024) {
+          setBusy(false, 'Post message');
+          setFormStatus('Message and attachment references exceed 1024 UTF-8 bytes.', true);
+          return;
+        }
+        await uploadAttachments();
         const response = await fetch(`${API_BASE}/messages`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
           body: new URLSearchParams({
             name: authorInput.value.trim(),
-            text: messageInput.value.trim(),
+            text,
             priority: messagePriorityInput.value
           })
         });
@@ -1493,7 +1849,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         watchAcceptedMessage();
       } catch (error) {
         setBusy(false, 'Try again');
-        setFormStatus('No response received. Check the board before submitting again.', true);
+        setFormStatus(error.message || 'No response received. Check the board before submitting again.', true);
       }
     }
 
@@ -1754,6 +2110,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     });
 
     refreshAdminState();
+    refreshAttachmentAvailability();
     synchronizeDeviceTime().then(() => refreshMessages()).then(scheduleNextPoll);
     setInterval(renderHeaderClock, 1000);
   </script>

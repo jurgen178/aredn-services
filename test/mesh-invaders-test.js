@@ -12,6 +12,7 @@ function environment(script) {
   const elements = new Map();
   const listeners = new Map();
   let confirmCalls = 0;
+  let confirmResult = true;
   const drawing = {
     calls: [],
     fillRect(...args) { this.calls.push(['rect', ...args]); },
@@ -44,10 +45,11 @@ function environment(script) {
       return { ok: true, json: async () => ({ version: 1, scores: [] }) };
     },
     requestAnimationFrame: () => 1, cancelAnimationFrame() {},
-    confirm: () => { confirmCalls++; return true; }, alert() {}, setTimeout() {}, Blob, URL
+    confirm: () => { confirmCalls++; return confirmResult; }, alert() {}, setTimeout() {}, Blob, URL
   });
   vm.runInContext(script, context);
-  return { context, element, responses, drawing, confirmCalls: () => confirmCalls };
+  return { context, element, responses, drawing, confirmCalls: () => confirmCalls,
+    setConfirmResult: result => { confirmResult = result; } };
 }
 
 async function main() {
@@ -116,8 +118,14 @@ async function main() {
   });
   await game.element('score-form').handlers.submit({ preventDefault() {} });
   assert.equal(game.element('score-form').hidden, true);
+  game.setConfirmResult(false);
   game.element('quit').handlers.click();
-  assert.equal(game.confirmCalls(), 0);
+  assert.equal(game.confirmCalls(), 1);
+  assert.equal(game.element('game').hidden, false);
+  assert.equal(game.element('start-screen').hidden, true);
+  game.setConfirmResult(true);
+  game.element('quit').handlers.click();
+  assert.equal(game.confirmCalls(), 2);
   assert.equal(game.element('game').hidden, true);
   assert.equal(game.element('start-screen').hidden, false);
 
