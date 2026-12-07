@@ -1372,7 +1372,7 @@ void writeMessageItems(AsyncResponseStream& response,
     }
     if (pretty)
     {
-      response.printf("    {\n      \"id\": %lu,\n      \"created_at\": ",
+      response.printf("    {\n      \"id\": %lu,\n      \"date\": ",
                       static_cast<unsigned long>(message.id));
       appendIsoTimestamp(response, message.createdAtEpoch);
       response.print(",\n      \"name\": ");

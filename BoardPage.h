@@ -888,7 +888,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           messages.push(...page.p.map((message) => {
             const exportedMessage = {
               id: message.i,
-              created_at: new Date(message.t * 1000).toISOString(),
+              date: new Date(message.t * 1000).toISOString(),
               name: message.u,
               text: message.m
             };

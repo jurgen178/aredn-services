@@ -1295,7 +1295,7 @@ private:
       if (!readUnsigned(reader, id) || id == 0 || !expect(reader, ',') ||
         !expect(reader, '"')) return false;
       reader.seek(reader.position() - 1);
-      if (!readString(reader, key, sizeof(key)) || strcmp(key, "created_at") != 0 ||
+      if (!readString(reader, key, sizeof(key)) || strcmp(key, "date") != 0 ||
         !expect(reader, ':')) return false;
       char timestamp[32]{};
       if (!readString(reader, timestamp, sizeof(timestamp)) || !expect(reader, ',') ||

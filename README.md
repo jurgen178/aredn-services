@@ -143,7 +143,7 @@ Messages are stored in `/messages.dat` as fixed-size records with a checksum. Re
 
 The in-memory index supports up to 4096 records. Imports currently retain at most 4095 messages; larger imports are accepted but truncated. JSON fixtures in the project are intended for import and pagination testing.
 
-Supported import fields are `id`, `created_at` in UTC ISO-8601 format (`YYYY-MM-DDTHH:MM:SSZ`), `name`, `text`, and optional `priority` (`green`, `orange`, or `red`).
+Supported import fields are `id`, `date` in UTC ISO-8601 format (`YYYY-MM-DDTHH:MM:SSZ`), `name`, `text`, and optional `priority` (`green`, `orange`, or `red`).
 
 ## API Reference
 
