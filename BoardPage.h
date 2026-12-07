@@ -683,7 +683,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       <div id="adminControls" class="admin-controls" hidden>
         <button id="resetButton" type="button">Reset all messages</button>
         <button id="importButton" class="admin-secondary" type="button">Import Messages</button>
-        <button id="formatButton" class="admin-secondary" type="button">Format FFat (Recovery)</button>
+        <button id="formatButton" class="admin-secondary" type="button">Format FFat</button>
         <input id="importFile" type="file" accept="application/json,.json" hidden>
         <button id="logoutButton" class="admin-secondary" type="button">Sign out</button>
       </div>
