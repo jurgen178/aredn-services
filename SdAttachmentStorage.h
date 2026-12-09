@@ -24,25 +24,25 @@ public:
     mountedAtStartup_ = false;
     if (!SD.begin(SS, SPI, 4000000, "/sd", 12, false))
     {
-      Serial.println("SD attachment storage unavailable; text messages remain available");
+      Serial.println("  SD attachment storage unavailable; text messages remain available");
       return false;
     }
     if (SD.cardType() == CARD_NONE)
     {
       SD.end();
-      Serial.println("No SD card found; text messages remain available");
+      Serial.println("  No SD card found; text messages remain available");
       return false;
     }
     if ((!SD.exists("/board-attachments") && !SD.mkdir("/board-attachments")) ||
         (!SD.exists("/board-attachments/staging") && !SD.mkdir("/board-attachments/staging")) ||
         (!SD.exists("/board-attachments/files") && !SD.mkdir("/board-attachments/files")))
     {
-      Serial.println("SD attachment directories unavailable");
+      Serial.println("  SD attachment directories unavailable");
       SD.end();
       return false;
     }
     mountedAtStartup_ = true;
-    Serial.println("SD attachment storage mounted");
+    Serial.println("  SD attachment storage mounted");
     return true;
   }
 
