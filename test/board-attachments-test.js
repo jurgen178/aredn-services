@@ -101,7 +101,7 @@ async function main() {
     'successful uploads are not repeated on retry');
 
   const fragment = run(`renderMarkdown("![photo](attachment:${id})", 1)`);
-  const button = fragment.children[0].children[0];
+  const button = fragment.children[0].children[0].children[0];
   assert.equal(button.tag, 'button');
   assert.match(button.children[0].src, /preview=1/);
   assert.equal(new URL(button.children[0].src, 'http://localhost').searchParams.get('name'),
@@ -118,19 +118,19 @@ async function main() {
   assert.equal(new URL(button.children[0].src, 'http://localhost').searchParams.get('name'), 'photo');
   assert.equal(button['aria-expanded'], 'true');
   assert.match(button.className, /expanded/);
-  const refreshed = run(`renderMarkdown("![photo](attachment:${id})", 1)`).children[0].children[0];
+  const refreshed = run(`renderMarkdown("![photo](attachment:${id})", 1)`).children[0].children[0].children[0];
   assert.match(refreshed.children[0].src, /image=1/, 'expanded image stays open on refresh');
-  const otherMessage = run(`renderMarkdown("![photo](attachment:${id})", 2)`).children[0].children[0];
+  const otherMessage = run(`renderMarkdown("![photo](attachment:${id})", 2)`).children[0].children[0].children[0];
   assert.match(otherMessage.children[0].src, /preview=1/, 'other messages remain collapsed');
   refreshed.handlers.click();
   assert.match(refreshed.children[0].src, /preview=1/);
   assert.equal(refreshed['aria-expanded'], 'false');
   assert.equal(refreshed.children[0].alt, 'photo');
   const broken = run(`renderMarkdown("![gone](attachment:${id})", 3)`).children[0].children[0];
-  broken.children[0].handlers.error();
+  broken.children[0].children[0].handlers.error();
   assert.equal(broken.replacement.className, 'attachment-unavailable');
   assert.equal(broken.replacement.textContent, '📎 gone (unavailable)');
-  const collapsed = run(`renderMarkdown("![photo](attachment:${id})", 1)`).children[0].children[0];
+  const collapsed = run(`renderMarkdown("![photo](attachment:${id})", 1)`).children[0].children[0].children[0];
   assert.match(collapsed.children[0].src, /preview=1/, 'collapsed state survives refresh');
   const fileFragment = run(`renderMarkdown("[notes.pdf](attachment:${id})")`);
   const fileLink = fileFragment.children[0].children[0];
@@ -139,8 +139,28 @@ async function main() {
   assert.equal(fileLink.download, 'notes.pdf');
   assert.equal(new URL(fileLink.href, 'http://localhost').searchParams.get('name'), 'notes.pdf');
 
+  const sizedImage = run(`renderMarkdown("![photo](attachment:${id})", 1, [{
+    id: '${id}', size: 1500, previewSize: 256
+  }])`);
+  assert.equal(sizedImage.children[0].children[0].className, 'attachment-image');
+  assert.equal(sizedImage.children[0].children[0].children[0].tag, 'button');
+  assert.equal(sizedImage.children[0].children[0].children[1].textContent,
+    'preview: 256 B · original: 1.5 KB');
+  const sizedFile = run(`renderMarkdown("[notes.pdf](attachment:${id})", '', [{
+    id: '${id}', size: 4096
+  }])`);
+  assert.equal(sizedFile.children[0].children[0].textContent, 'notes.pdf (4.1 KB)');
+
+  run(`renderMessages([{
+    i: 17, t: 0, u: 'N0CALL', m: '![photo](attachment:${id})', p: 'green',
+    a: [{ id: '${id}', size: 1500, previewSize: 256 }]
+  }])`);
+  assert.equal(element('messageList').children[0].children[1]
+    .children[0].children[0].children[0].children[1].textContent,
+  'preview: 256 B · original: 1.5 KB');
+
   const unicodeImage = run(`renderMarkdown("![München & See.png](attachment:${id})", 4)`)
-    .children[0].children[0];
+    .children[0].children[0].children[0];
   assert.equal(new URL(unicodeImage.children[0].src, 'http://localhost').searchParams.get('name'),
     'München & See-preview.jpg');
   unicodeImage.handlers.click();
@@ -156,15 +176,17 @@ async function main() {
   assert.ok(requests.some(request => request.options?.method === 'DELETE'));
 
   confirmResize = false;
-  input.files = [{ name: 'too-big.jpg', type: 'image/jpeg', size: 5 * 1024 * 1024 + 1 }];
+  const maxFileSize = 6000000;
+  input.files = [{ name: 'too-big.jpg', type: 'image/jpeg', size: maxFileSize + 1 }];
   await input.handlers.change();
   assert.equal(run('selectedAttachments.length'), 0);
-  assert.match(element('formStatus').textContent, /5 MiB/);
+  assert.match(element('formStatus').textContent, /6 MB/);
 
-  input.files = [{ name: 'max.pdf', type: 'application/pdf', size: 5 * 1024 * 1024 }];
+  input.files = [{ name: 'max.pdf', type: 'application/pdf', size: maxFileSize }];
   await input.handlers.change();
   assert.equal(run('selectedAttachments.length'), 1);
-  assert.equal(run('selectedAttachments[0].file.size'), 5 * 1024 * 1024);
+  assert.equal(run('selectedAttachments[0].file.size'), maxFileSize);
+  assert.equal(element('attachmentList').children[0].children[0].textContent, 'max.pdf (6.0 MB)');
   await element('attachmentList').children[0].children[1].handlers.click();
   assert.equal(run('selectedAttachments.length'), 0);
 

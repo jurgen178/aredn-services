@@ -13,7 +13,7 @@
 class SdAttachmentStorage
 {
 public:
-  static constexpr size_t MAX_FILE_SIZE = 5 * 1024 * 1024;
+  static constexpr size_t MAX_FILE_SIZE = 6000000;
   static constexpr size_t MAX_PREVIEW_SIZE = 32 * 1024;
   static constexpr size_t MAX_STAGED_PARTS = 64;
 
@@ -116,6 +116,29 @@ public:
     else if (bytes < 1000000000ULL)
       std::snprintf(output, length, "%.1f MB", static_cast<double>(bytes) / 1e6);
     else std::snprintf(output, length, "%.1f GB", static_cast<double>(bytes) / 1e9);
+  }
+
+  static void formatFreeBytes(char* output, size_t length, uint64_t freeBytes, uint64_t cardBytes)
+  {
+    if (freeBytes >= cardBytes || freeBytes < 1000ULL)
+    {
+      formatBytes(output, length, freeBytes);
+      return;
+    }
+
+    const uint64_t step = freeBytes < 1000000ULL ? 100ULL
+        : freeBytes < 1000000000ULL ? 100000ULL : 100000000ULL;
+    uint64_t displayedBytes = freeBytes - freeBytes % step;
+    char freeText[32];
+    char cardText[32];
+    formatBytes(freeText, sizeof(freeText), displayedBytes);
+    formatBytes(cardText, sizeof(cardText), cardBytes);
+    // Keep occupied space visible even when the rounded card size equals the floored free size.
+    if (std::strcmp(freeText, cardText) == 0 && displayedBytes >= step)
+    {
+      displayedBytes -= step;
+    }
+    formatBytes(output, length, displayedBytes);
   }
 
   Result beginUpload(const char* id, bool preview, size_t total)
@@ -229,6 +252,18 @@ public:
     char filename[96];
     path(filename, sizeof(filename), id, preview, "file");
     return SD.exists(filename);
+  }
+
+  bool committedSize(const char* id, bool preview, size_t& size) const
+  {
+    if (!mountedAtStartup_ || !AttachmentReferences::validId(id)) return false;
+    char filename[96];
+    path(filename, sizeof(filename), id, preview, "file");
+    File file = SD.open(filename, FILE_READ);
+    if (!file) return false;
+    size = file.size();
+    file.close();
+    return true;
   }
 
   bool promote(const char* id, bool preview)

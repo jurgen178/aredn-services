@@ -380,12 +380,14 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     .attachment-item { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .attachment-item span { flex: 1 1 130px; overflow-wrap: anywhere; }
     .attachment-item button { min-height: 34px; padding: 0 10px; }
-    .attachment-preview { display: inline-block; max-width: 180px; padding: 0; background: transparent; vertical-align: middle; }
+    .attachment-image { display: inline-flex; flex-direction: column; align-items: flex-start; max-width: 100%; vertical-align: middle; }
+    .attachment-preview { display: inline-block; max-width: 180px; padding: 0; background: transparent; }
     .attachment-preview img { display: block; max-width: 100%; max-height: 150px; }
     .attachment-preview.expanded { max-width: 100%; }
     .attachment-preview.expanded img { max-height: none; }
     .attachment-preview.loading { cursor: progress; }
     .attachment-preview.loading img { opacity: 0.5; }
+    .attachment-caption { margin-top: 3px; color: var(--muted); font-size: 0.85em; }
     .attachment-unavailable { color: #8a8f98; font-style: italic; }
 
     .message-admin-actions {
@@ -584,7 +586,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         <option value="red">Red · urgent</option>
       </select>
       <div id="editAttachmentControls" hidden>
-        <label for="editAttachmentFiles">Attachments (up to 4 files, max 5 MiB per file)</label>
+        <label for="editAttachmentFiles">Attachments (up to 4 files, max 6 MB per file)</label>
         <input id="editAttachmentFiles" type="file" multiple>
         <div id="editAttachmentList" class="attachment-list"></div>
       </div>
@@ -652,7 +654,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         <p class="admin-note">Optional formatting: <code># heading</code>, <code>**bold**</code>, <code>*italic*</code>, <code>- list</code></p>
 
         <div id="attachmentControls" hidden>
-          <label for="attachmentFiles">Attachments (up to 4 files, max 5 MiB per file)</label>
+          <label for="attachmentFiles">Attachments (up to 4 files, max 6 MB per file)</label>
           <input id="attachmentFiles" type="file" multiple>
           <div id="attachmentList" class="attachment-list"></div>
         </div>
@@ -796,7 +798,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     let editAttachments = [];
     let attachmentStorageAvailable = false;
     const expandedAttachments = new Set();
-    const MAX_ATTACHMENT_SIZE = 5 * 1024 * 1024;
+    const MAX_ATTACHMENT_SIZE = 6000000;
     const MAX_ATTACHMENTS = 4;
     let editDialogResolve = null;
     const POLL_INTERVAL_MS = 30000;
@@ -1008,6 +1010,14 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         (name ? `&name=${encodeURIComponent(name)}` : '');
     }
 
+    function formatAttachmentSize(bytes) {
+      if (!Number.isSafeInteger(bytes) || bytes < 0) return null;
+      if (bytes < 1000) return `${bytes} B`;
+      if (bytes < 1000000) return `${(bytes / 1000).toFixed(1)} KB`;
+      if (bytes < 1000000000) return `${(bytes / 1000000).toFixed(1)} MB`;
+      return `${(bytes / 1000000000).toFixed(1)} GB`;
+    }
+
     function previewFilename(label) {
       const base = label.replace(/\.[^.]+$/, '') || label;
       return `${attachmentLabel(base)}-preview.jpg`;
@@ -1021,7 +1031,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         row.className = 'attachment-item';
         const label = document.createElement('span');
         label.textContent = attachment.file
-          ? `${attachment.name} (${Math.ceil(attachment.file.size / 1024)} KiB)`
+          ? `${attachment.name} (${formatAttachmentSize(attachment.file.size)})`
           : attachment.name;
         row.append(label);
         if (attachment.image) {
@@ -1113,7 +1123,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           }
         }
         if (data.size > MAX_ATTACHMENT_SIZE) {
-          throw new Error(`${file.name}: file must be at most 5 MiB.`);
+          throw new Error(`${file.name}: file must be at most 6 MB.`);
         }
         attachments.push({
           id: attachmentId(), name, file: data, preview, image,
@@ -1286,6 +1296,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         const attachment = token.match(/^(!?)\[([^\]\n]*)\]\(attachment:([0-9a-f]{32})\)$/);
         if (attachment !== null) {
           const label = attachment[2] || 'Attachment';
+          const sizeInfo = imageState.attachmentSizes.get(attachment[3]);
           const unavailablePlaceholder = () => {
             const placeholder = document.createElement('span');
             placeholder.className = 'attachment-unavailable';
@@ -1297,6 +1308,8 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             parent.append(unavailablePlaceholder());
           } else if (attachment[1]) {
             const key = `${imageState.messageId}:${imageState.index++}:${attachment[3]}`;
+            const container = document.createElement('span');
+            container.className = 'attachment-image';
             const button = document.createElement('button');
             button.type = 'button';
             const image = document.createElement('img');
@@ -1313,7 +1326,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             }
             image.addEventListener('error', () => {
               request++;
-              button.replaceWith(unavailablePlaceholder());
+              container.replaceWith(unavailablePlaceholder());
             });
             updateImage();
             button.append(image);
@@ -1342,12 +1355,27 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
               full.addEventListener('error', finish);
               full.src = attachmentUrl(attachment[3], 'image', label);
             });
-            parent.append(button);
+            container.append(button);
+            if (sizeInfo !== undefined) {
+              const sizes = [];
+              const previewSize = formatAttachmentSize(sizeInfo.previewSize);
+              const originalSize = formatAttachmentSize(sizeInfo.size);
+              if (previewSize !== null) sizes.push(`preview: ${previewSize}`);
+              if (originalSize !== null) sizes.push(`original: ${originalSize}`);
+              if (sizes.length !== 0) {
+                const caption = document.createElement('span');
+                caption.className = 'attachment-caption';
+                caption.textContent = sizes.join(' · ');
+                container.append(caption);
+              }
+            }
+            parent.append(container);
           } else {
             const link = document.createElement('a');
             link.href = attachmentUrl(attachment[3], '', label);
             link.download = label;
-            link.textContent = label;
+            const size = formatAttachmentSize(sizeInfo?.size);
+            link.textContent = size === null ? label : `${label} (${size})`;
             parent.append(link);
           }
         } else if (token.startsWith('**') && token.endsWith('**')) {
@@ -1379,10 +1407,11 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       }
     }
 
-    function renderMarkdown(source, messageId = '') {
+    function renderMarkdown(source, messageId = '', attachments = []) {
       const fragment = document.createDocumentFragment();
       const lines = source.replace(/\r\n?/g, '\n').split('\n');
-      const imageState = { messageId, index: 0 };
+      const attachmentSizes = new Map(attachments.map((attachment) => [attachment.id, attachment]));
+      const imageState = { messageId, index: 0, attachmentSizes };
       let paragraph = null;
       let list = null;
 
@@ -1459,7 +1488,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
 
         const text = document.createElement('div');
         text.className = 'message-text';
-        text.append(renderMarkdown(message.m, message.i));
+        text.append(renderMarkdown(message.m, message.i, message.a));
         article.append(meta, text);
         if (adminAuthenticated) {
           const actions = document.createElement('div');

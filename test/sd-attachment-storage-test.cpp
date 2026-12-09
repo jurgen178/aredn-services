@@ -33,6 +33,7 @@ int main()
   using Result = SdAttachmentStorage::Result;
   constexpr char id[] = "0123456789abcdef0123456789abcdef";
   const uint8_t bytes[] = {1, 2, 3};
+  assert(SdAttachmentStorage::MAX_FILE_SIZE == 6 * 1000 * 1000);
   assert(storage.beginUpload("invalid", false, 3) == Result::Invalid);
   assert(storage.beginUpload(id, true, 0) == Result::Invalid);
   assert(storage.beginUpload(id, false, SdAttachmentStorage::MAX_FILE_SIZE + 1) == Result::Invalid);
@@ -116,6 +117,10 @@ int main()
   AttachmentPromotion<SdAttachmentStorage> promotion(storage);
   assert(promotion.prepare(refs));
   assert(storage.committed(other, false) && storage.committed(other, true));
+  size_t committedSize = 0;
+  assert(storage.committedSize(other, false, committedSize) && committedSize == 3);
+  assert(storage.committedSize(other, true, committedSize) && committedSize == 3);
+  assert(!storage.committedSize("invalid", false, committedSize));
   assert(promotion.rollback());
   assert(storage.staged(other, false) && storage.staged(other, true));
 
@@ -189,6 +194,14 @@ int main()
   assert(std::strcmp(text, "1.5 MB") == 0);
   SdAttachmentStorage::formatBytes(text, sizeof(text), 31900000000ULL);
   assert(std::strcmp(text, "31.9 GB") == 0);
+  SdAttachmentStorage::formatFreeBytes(text, sizeof(text), 31890000000ULL, 31900000000ULL);
+  assert(std::strcmp(text, "31.8 GB") == 0);
+  SdAttachmentStorage::formatFreeBytes(text, sizeof(text), 31830000000ULL, 31840000000ULL);
+  assert(std::strcmp(text, "31.7 GB") == 0);
+  SdAttachmentStorage::formatFreeBytes(text, sizeof(text), 31900000000ULL, 31900000000ULL);
+  assert(std::strcmp(text, "31.9 GB") == 0);
+  SdAttachmentStorage::formatFreeBytes(text, sizeof(text), 0, 31900000000ULL);
+  assert(std::strcmp(text, "0 B") == 0);
   assert(AttachmentFilename::disposition("test.txt", "fallback", false) ==
          "attachment; filename=\"test.txt\"; filename*=UTF-8''test.txt");
   assert(AttachmentFilename::disposition("M\xc3\xbcnchen & See.png", "fallback", true) ==

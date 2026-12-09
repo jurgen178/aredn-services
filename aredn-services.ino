@@ -416,7 +416,7 @@ void drawBoardDisplay()
     }
     drawDisplayLine(4, "WiFi: ", metrics);
     snprintf(metrics, sizeof(metrics), "%lu KB",
-             static_cast<unsigned long>(ESP.getFreeHeap() / 1024));
+             static_cast<unsigned long>(ESP.getFreeHeap() / 1000));
     drawDisplayLine(5, "Heap: ", metrics);
     const uint32_t storageTotal = messageBoard.totalBytes();
     const uint32_t storageUsed = messageBoard.usedBytes();
@@ -516,7 +516,7 @@ void drawBoardDisplay()
       const SdAttachmentStorage::Stats& stats = sdAttachmentStorage.stats();
       char value[22];
       drawDisplayLine(1, "State: ", "Ready");
-      SdAttachmentStorage::formatBytes(value, sizeof(value), stats.freeBytes);
+      SdAttachmentStorage::formatFreeBytes(value, sizeof(value), stats.freeBytes, stats.cardBytes);
       drawDisplayLine(2, "Free: ", value);
       SdAttachmentStorage::formatBytes(value, sizeof(value), stats.cardBytes);
       drawDisplayLine(3, "Card: ", value);
@@ -600,9 +600,9 @@ void drawBoardDisplay()
       if(fetchBytes == 0)
         strlcpy(value, "N/A", sizeof(value));
       else
-        snprintf(value, sizeof(value), "%lu.%lu KiB",
-                static_cast<unsigned long>(fetchBytes / 1024),
-                static_cast<unsigned long>((fetchBytes % 1024) * 10 / 1024));
+        snprintf(value, sizeof(value), "%lu.%lu KB",
+                static_cast<unsigned long>(fetchBytes / 1000),
+                static_cast<unsigned long>((fetchBytes % 1000) / 100));
       drawDisplayLine(7, "Data: ", value);
     }
     else
@@ -1489,6 +1489,55 @@ MessageMutationStart startMessageMutation(const MessageMutationJob& job)
   return MessageMutationStart::Unavailable;
 }
 
+void appendAttachmentSizes(AsyncResponseStream& response, const char* text)
+{
+  AttachmentReferences::List attachments;
+  if (!AttachmentReferences::collect(text, attachments) || attachments.count == 0)
+  {
+    return;
+  }
+
+  bool first = true;
+  for (size_t i = 0; i < attachments.count; ++i)
+  {
+    size_t originalSize = 0;
+    size_t previewSize = 0;
+    const bool hasOriginal =
+        sdAttachmentStorage.committedSize(attachments.ids[i], false, originalSize);
+    const bool hasPreview =
+        sdAttachmentStorage.committedSize(attachments.ids[i], true, previewSize);
+    if (!hasOriginal && !hasPreview)
+    {
+      continue;
+    }
+
+    if (first)
+    {
+      response.print(",\"a\":[");
+    }
+    else
+    {
+      response.write(',');
+    }
+    response.print("{\"id\":");
+    appendJsonString(response, attachments.ids[i]);
+    if (hasOriginal)
+    {
+      response.printf(",\"size\":%lu", static_cast<unsigned long>(originalSize));
+    }
+    if (hasPreview)
+    {
+      response.printf(",\"previewSize\":%lu", static_cast<unsigned long>(previewSize));
+    }
+    response.write('}');
+    first = false;
+  }
+  if (!first)
+  {
+    response.write(']');
+  }
+}
+
 void writeMessageItems(AsyncResponseStream& response,
                        File& file,
                        uint32_t& count,
@@ -1499,7 +1548,8 @@ void writeMessageItems(AsyncResponseStream& response,
                        uint32_t afterId = 0,
                        bool* hasMore = nullptr,
                        const String* searchTerm = nullptr,
-                       int priorityFilter = -1)
+                       int priorityFilter = -1,
+                       bool includeAttachmentSizes = false)
 {
   // The ID-sorted index lets incremental polling skip records already seen by the client.
   if (hasMore != nullptr)
@@ -1578,6 +1628,10 @@ void writeMessageItems(AsyncResponseStream& response,
       appendJsonString(response, message.name);
       response.print(",\"m\":");
       appendJsonString(response, message.text);
+      if (includeAttachmentSizes)
+      {
+        appendAttachmentSizes(response, message.text);
+      }
       response.print(",\"p\":");
       appendJsonString(response, messagePriorityName(message.priority));
       response.write('}');
@@ -2837,10 +2891,20 @@ void registerRoutes()
         ? request->getParam("boot")->value()
         : String();
 
+    const bool includeAttachmentSizes =
+        sdAttachmentStorage.mountedAtStartup() && attachmentCommitMutex != nullptr;
+    if (includeAttachmentSizes &&
+        xSemaphoreTake(attachmentCommitMutex, 0) != pdTRUE)
+    {
+      request->send(503, "application/json", "{\"error\":\"board_busy\"}");
+      return;
+    }
+
     File file;
     bool boardBusy = false;
     if (!messageBoard.openReaderExclusive(file, boardBusy))
     {
+      if (includeAttachmentSizes) xSemaphoreGive(attachmentCommitMutex);
       request->send(boardBusy ? 503 : 500, "application/json",
                     boardBusy ? "{\"error\":\"board_busy\"}" :
                                 "{\"error\":\"board_unavailable\"}");
@@ -2871,13 +2935,15 @@ void registerRoutes()
                      static_cast<long long>(currentEpoch));
     uint32_t count = 0;
     writeMessageItems(*response, file, count, false, true, limit, beforeId, afterId, &hasMore,
-              searchTerm.isEmpty() ? nullptr : &searchTerm, priorityFilter);
+              searchTerm.isEmpty() ? nullptr : &searchTerm, priorityFilter,
+              includeAttachmentSizes);
     response->printf("],\"h\":%s,\"c\":%lu,\"u\":%lu,\"z\":%lu}",
              hasMore ? "true" : "false",
                      static_cast<unsigned long>(messageBoard.messageCount()),
                      static_cast<unsigned long>(messageBoard.usedBytes()),
                      static_cast<unsigned long>(messageBoard.totalBytes()));
     messageBoard.closeReaderExclusive(file);
+    if (includeAttachmentSizes) xSemaphoreGive(attachmentCommitMutex);
     request->send(response);
   });
 
@@ -3492,9 +3558,9 @@ void setup()
   Serial.printf("Hardware: %s | cores: %d | PSRAM: %lu KB | flash: %lu MB | free heap: %lu KB\n",
                 ESP.getChipModel(),
                 ESP.getChipCores(),
-                static_cast<unsigned long>(ESP.getPsramSize() / 1024),
-                static_cast<unsigned long>(ESP.getFlashChipSize() / (1024 * 1024)),
-                static_cast<unsigned long>(ESP.getFreeHeap() / 1024));
+                static_cast<unsigned long>(ESP.getPsramSize() / 1000),
+                static_cast<unsigned long>(ESP.getFlashChipSize() / 1000000),
+                static_cast<unsigned long>(ESP.getFreeHeap() / 1000));
 
   if (!messageBoard.begin())
   {
