@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <sys/time.h>
 #include <esp_system.h>
+#include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
 #include <esp_timer.h>
 #include <new>
@@ -18,6 +19,10 @@
 #include "CameraLed.h"
 #include "CameraSetupPage.h"
 #include "FfatMessageBoard.h"
+#include "SdAttachmentStorage.h"
+#include "AttachmentFilename.h"
+#include "AttachmentPromotion.h"
+#include "AttachmentRetry.h"
 #include "MeshScores.h"
 #include "MeshInvadersPage.h"
 #include "MeshSetupPage.h"
@@ -60,7 +65,8 @@ constexpr uint8_t OLED_HEIGHT = 64;
 constexpr int8_t OLED_RESET = -1;
 constexpr uint8_t OLED_ADDRESS = 0x3C;
 constexpr uint32_t OLED_PAGE_INTERVAL_MS = 5000;
-constexpr uint8_t OLED_PAGE_COUNT = 4;
+constexpr uint8_t OLED_PAGE_COUNT = 5;
+constexpr uint32_t SD_STATS_INTERVAL_MS = 60000;
 #if defined(ARDUINO_NANO_ESP32)
 CameraLed cameraLed;
 #endif
@@ -70,6 +76,7 @@ AsyncWebServer server(80);
 Preferences wifiPreferences;
 Adafruit_SSD1306 display(OLED_WIDTH, OLED_HEIGHT, &Wire, OLED_RESET);
 FfatMessageBoard messageBoard;
+SdAttachmentStorage sdAttachmentStorage;
 MeshScores meshScores;
 ReolinkCamera reolinkCamera;
 std::atomic<uint32_t> messageBoardPageAccessCount{0};
@@ -103,6 +110,8 @@ struct MessageMutationJob
 MessageMutationJob messageMutationJob;
 std::atomic<bool> messageMutationActive{false};
 std::atomic<ImportJobState> messageMutationState{ImportJobState::Idle};
+std::atomic<bool> attachmentCleanupRequested{false};
+std::atomic<bool> attachmentCleanupRunning{false};
 std::atomic<bool> wifiCredentialsSaved{false};
 std::atomic<bool> wifiConfigRequestPending{false};
 std::atomic<uint8_t> wifiProvisionState{0};
@@ -116,6 +125,7 @@ std::atomic<uint32_t> wifiDisconnectAtMs{0};
 SemaphoreHandle_t clientTimeMutex = nullptr;
 // The admin session and login throttling state below are protected by adminMutex.
 SemaphoreHandle_t adminMutex = nullptr;
+SemaphoreHandle_t attachmentCommitMutex = nullptr;
 struct AdminSession
 {
   char token[ADMIN_TOKEN_LENGTH + 1]{};
@@ -153,6 +163,8 @@ bool wasConnected = false;
 uint32_t lastDisplayUpdate = 0;
 uint32_t displayedBoardRevision = 0;
 uint8_t displayedPage = 0;
+bool sdStatsValid = false;
+uint32_t lastSdStatsRefresh = 0;
 bool displayAvailable = false;
 bool latestMessageAvailable = false;
 FfatMessageBoard::Message latestMessage{};
@@ -178,6 +190,25 @@ struct ImportUploadState
   bool started = false;
   bool finished = false;
   const char* error = nullptr;
+};
+
+struct AttachmentUploadState
+{
+  bool started = false;
+  bool finished = false;
+  bool lockHeld = false;
+  SdAttachmentStorage::Result result = SdAttachmentStorage::Result::Invalid;
+};
+
+struct AttachmentMutexLease
+{
+  explicit AttachmentMutexLease(SemaphoreHandle_t mutex) : mutex(mutex) {}
+  ~AttachmentMutexLease()
+  {
+    if (mutex != nullptr) xSemaphoreGive(mutex);
+  }
+
+  SemaphoreHandle_t mutex;
 };
 
 void drawDisplayLine(uint8_t row, const char* label, const char* value)
@@ -464,6 +495,37 @@ void drawBoardDisplay()
       display.setCursor(0, 28);
       // Four 21-character lines fit between y=28 and the bottom edge; longer text is truncated.
       printDisplayUtf8Ellipsis(latestMessage.text, 84);
+    }
+  }
+  else if (displayedPage == 3)
+  {
+    display.println("SD ATTACHMENTS");
+    if (!sdAttachmentStorage.mountedAtStartup())
+    {
+      drawDisplayLine(1, "State: ", "No card");
+      drawDisplayLine(3, "Insert card and", "");
+      drawDisplayLine(4, "restart to enable", "");
+    }
+    else if (!sdStatsValid)
+    {
+      drawDisplayLine(1, "State: ", "Ready");
+      drawDisplayLine(2, "Reading card...", "");
+    }
+    else
+    {
+      const SdAttachmentStorage::Stats& stats = sdAttachmentStorage.stats();
+      char value[22];
+      drawDisplayLine(1, "State: ", "Ready");
+      SdAttachmentStorage::formatBytes(value, sizeof(value), stats.freeBytes);
+      drawDisplayLine(2, "Free: ", value);
+      SdAttachmentStorage::formatBytes(value, sizeof(value), stats.cardBytes);
+      drawDisplayLine(3, "Card: ", value);
+      snprintf(value, sizeof(value), "%lu", static_cast<unsigned long>(stats.files));
+      drawDisplayLine(4, "Files: ", value);
+      SdAttachmentStorage::formatBytes(value, sizeof(value), stats.attachmentBytes);
+      drawDisplayLine(5, "Used: ", value);
+      snprintf(value, sizeof(value), "%lu", static_cast<unsigned long>(stats.staged));
+      drawDisplayLine(6, "Pending: ", value);
     }
   }
   else
@@ -1240,13 +1302,106 @@ void abortUnfinishedImport(const ImportUploadState* state)
   }
 }
 
+bool cleanUnusedAttachments()
+{
+  if (!sdAttachmentStorage.mountedAtStartup() || attachmentCommitMutex == nullptr ||
+      xSemaphoreTake(attachmentCommitMutex, portMAX_DELAY) != pdTRUE)
+    return false;
+  if (importUploadActive.load(std::memory_order_acquire) ||
+      importJobState.load(std::memory_order_acquire) == ImportJobState::Running)
+  {
+    xSemaphoreGive(attachmentCommitMutex);
+    return false;
+  }
+
+  File file;
+  bool busy = false;
+  bool opened = false;
+  for (unsigned attempt = 0; attempt < 30 && !opened; ++attempt)
+  {
+    opened = messageBoard.openReaderExclusive(file, busy);
+    if (!opened && busy) vTaskDelay(pdMS_TO_TICKS(250));
+    else if (!opened) break;
+  }
+  if (!opened)
+  {
+    xSemaphoreGive(attachmentCommitMutex);
+    return false;
+  }
+
+  const size_t capacity = static_cast<size_t>(messageBoard.messageCount()) *
+      AttachmentReferences::MAX_ATTACHMENTS;
+  AttachmentReferences::Key* keys = capacity == 0 ? nullptr :
+      static_cast<AttachmentReferences::Key*>(
+          heap_caps_malloc(capacity * sizeof(AttachmentReferences::Key),
+                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (capacity != 0 && keys == nullptr)
+    keys = static_cast<AttachmentReferences::Key*>(
+        malloc(capacity * sizeof(AttachmentReferences::Key)));
+  bool valid = capacity == 0 || keys != nullptr;
+  size_t count = 0;
+  for (uint32_t i = 0; valid && i < messageBoard.messageCount(); ++i)
+  {
+    FfatMessageBoard::Message message{};
+    AttachmentReferences::List references;
+    valid = messageBoard.readAtExclusive(file, i, message) &&
+            AttachmentReferences::collect(message.text, references);
+    if (valid)
+    {
+      for (size_t j = 0; j < references.count; ++j)
+        keys[count++] = AttachmentReferences::key(references.ids[j]);
+    }
+    if ((i & 31U) == 0) vTaskDelay(1);
+  }
+  messageBoard.closeReaderExclusive(file);
+  if (valid && count > 1)
+    qsort(keys, count, sizeof(AttachmentReferences::Key), AttachmentReferences::compareKeys);
+  const bool cleaned = valid && sdAttachmentStorage.cleanup(keys, count, false);
+  free(keys);
+  xSemaphoreGive(attachmentCommitMutex);
+  return cleaned;
+}
+
+void requestAttachmentCleanup();
+
+void attachmentCleanupTask(void*)
+{
+  while (attachmentCleanupRequested.exchange(false))
+  {
+    if (!cleanUnusedAttachments())
+      Serial.println("SD attachment cleanup could not be completed");
+  }
+  attachmentCleanupRunning.store(false);
+  if (attachmentCleanupRequested.load()) requestAttachmentCleanup();
+  vTaskDelete(nullptr);
+}
+
+void requestAttachmentCleanup()
+{
+  if (!sdAttachmentStorage.mountedAtStartup() || attachmentCommitMutex == nullptr) return;
+  attachmentCleanupRequested.store(true);
+  bool expected = false;
+  if (!attachmentCleanupRunning.compare_exchange_strong(expected, true)) return;
+  if (xTaskCreatePinnedToCore(attachmentCleanupTask, "attachmentCleanup", 8192,
+                              nullptr, 1, nullptr, 1) != pdPASS)
+  {
+    attachmentCleanupRunning.store(false);
+    Serial.println("Could not start SD attachment cleanup");
+  }
+}
+
 // Parsing a large import takes up to a minute. It must not run in the async_tcp task: that task
 // has to keep draining AsyncTCP's fixed-size event queue, otherwise lwIP's tcpip thread blocks on
 // the full queue and the next response write deadlocks against it until the task watchdog fires.
 void importFinishTask(void*)
 {
-  const bool success = messageBoard.finishImport();
-  importJobReason = messageBoard.importError();
+  const bool locked = attachmentCommitMutex != nullptr &&
+      xSemaphoreTake(attachmentCommitMutex, portMAX_DELAY) == pdTRUE;
+  const bool lockFailed = attachmentCommitMutex != nullptr && !locked;
+  if (lockFailed) messageBoard.abortImport();
+  const bool success = !lockFailed && messageBoard.finishImport();
+  if (locked) xSemaphoreGive(attachmentCommitMutex);
+  importJobReason = lockFailed ? "attachment_lock_unavailable" : messageBoard.importError();
   importJobCount.store(success ? messageBoard.messageCount() : 0, std::memory_order_relaxed);
   if (success)
   {
@@ -1255,6 +1410,7 @@ void importFinishTask(void*)
   importJobState.store(success ? ImportJobState::Succeeded : ImportJobState::Failed,
                        std::memory_order_release);
   importUploadActive.store(false, std::memory_order_release);
+  if (success) requestAttachmentCleanup();
   vTaskDelete(nullptr);
 }
 
@@ -1273,12 +1429,40 @@ bool startImportFinish()
 void messageMutationTask(void*)
 {
   const MessageMutationJob job = messageMutationJob;
-  const bool success = job.type == MessageMutationType::Delete
+  const bool locked = attachmentCommitMutex != nullptr &&
+      xSemaphoreTake(attachmentCommitMutex, portMAX_DELAY) == pdTRUE;
+  AttachmentReferences::List references;
+  AttachmentPromotion<SdAttachmentStorage> promotion(sdAttachmentStorage);
+  bool valid = attachmentCommitMutex == nullptr || locked;
+  if (valid && job.type == MessageMutationType::Update)
+  {
+    FfatMessageBoard::Message previous{};
+    AttachmentReferences::List oldReferences;
+    valid = messageBoard.readById(job.id, previous) &&
+            AttachmentReferences::collect(previous.text, oldReferences) &&
+            AttachmentReferences::collect(job.text, references);
+    if (valid && locked) valid = promotion.prepare(references, &oldReferences);
+    else if (valid && references.count != 0)
+    {
+      for (size_t i = 0; valid && i < references.count; ++i)
+      {
+        bool existing = false;
+        for (size_t j = 0; j < oldReferences.count; ++j)
+          existing |= strcmp(references.ids[i], oldReferences.ids[j]) == 0;
+        valid = existing;
+      }
+    }
+  }
+  const bool success = valid && (job.type == MessageMutationType::Delete
       ? messageBoard.remove(job.id)
-      : messageBoard.update(job.id, job.name, job.text, job.priority);
+      : messageBoard.update(job.id, job.name, job.text, job.priority));
+  if (!success && !promotion.rollback())
+    Serial.println("Could not roll back SD attachments");
+  if (locked) xSemaphoreGive(attachmentCommitMutex);
   if (success)
   {
     markBoardChanged(true);
+    requestAttachmentCleanup();
   }
   messageMutationState.store(success ? ImportJobState::Succeeded : ImportJobState::Failed,
                              std::memory_order_release);
@@ -1441,10 +1625,81 @@ void handleSubmitMessage(AsyncWebServerRequest* request)
     return;
   }
 
+  AttachmentReferences::List attachments;
+  if (!AttachmentReferences::collect(text.c_str(), attachments))
+  {
+    request->send(400, "application/json", "{\"error\":\"invalid_attachments\"}");
+    return;
+  }
+  AttachmentPromotion<SdAttachmentStorage> promotion(sdAttachmentStorage);
+  if (attachments.count != 0)
+  {
+    if (!sdAttachmentStorage.mountedAtStartup())
+    {
+      request->send(503, "application/json", "{\"error\":\"sd_unavailable\"}");
+      return;
+    }
+    if (attachmentCommitMutex == nullptr ||
+        xSemaphoreTake(attachmentCommitMutex, 0) != pdTRUE)
+    {
+      request->send(503, "application/json", "{\"error\":\"board_busy\"}");
+      return;
+    }
+    bool hasCommitted = false;
+    for (size_t i = 0; i < attachments.count; ++i)
+      hasCommitted |= sdAttachmentStorage.committed(attachments.ids[i], false);
+    if (hasCommitted)
+    {
+      File existingFile;
+      bool boardBusy = false;
+      if (!messageBoard.openReaderExclusive(existingFile, boardBusy))
+      {
+        xSemaphoreGive(attachmentCommitMutex);
+        request->send(boardBusy ? 503 : 500, "application/json",
+            boardBusy ? "{\"error\":\"board_busy\"}" : "{\"error\":\"board_unavailable\"}");
+        return;
+      }
+      uint32_t existingId = 0;
+      const AttachmentRetryResult retry = findAttachmentRetry(
+          messageBoard, existingFile, author.c_str(), text.c_str(),
+          static_cast<uint8_t>(priority), existingId, []() { vTaskDelay(1); });
+      messageBoard.closeReaderExclusive(existingFile);
+      if (retry != AttachmentRetryResult::Missing)
+      {
+        xSemaphoreGive(attachmentCommitMutex);
+        if (retry == AttachmentRetryResult::Unreadable)
+        {
+          request->send(500, "application/json", "{\"error\":\"board_unavailable\"}");
+          return;
+        }
+        char responseBody[48];
+        snprintf(responseBody, sizeof(responseBody), "{\"accepted\":true,\"id\":%lu}",
+                 static_cast<unsigned long>(existingId));
+        request->send(202, "application/json", responseBody);
+        return;
+      }
+    }
+    if (!promotion.prepare(attachments))
+    {
+      if (!promotion.rollback()) Serial.println("Could not roll back SD attachments");
+      xSemaphoreGive(attachmentCommitMutex);
+      request->send(400, "application/json", "{\"error\":\"attachment_unavailable\"}");
+      return;
+    }
+  }
+
   uint32_t messageId = 0;
   // Persist only after validation and a usable timestamp are available.
   const FfatMessageBoard::SubmitResult result = messageBoard.enqueue(
       author.c_str(), text.c_str(), static_cast<int64_t>(time(nullptr)), priority, messageId);
+  if (attachments.count != 0)
+  {
+    if (result != FfatMessageBoard::SubmitResult::Accepted)
+    {
+      if (!promotion.rollback()) Serial.println("Could not roll back SD attachments");
+    }
+    xSemaphoreGive(attachmentCommitMutex);
+  }
   if (result == FfatMessageBoard::SubmitResult::Invalid)
   {
     request->send(400, "application/json", "{\"error\":\"invalid_message\"}");
@@ -2206,8 +2461,18 @@ void registerRoutes()
       });
       const bool claimed = !importUploadActive.exchange(true, std::memory_order_acq_rel);
       const bool authenticated = isAdminAuthenticated(request);
+      bool importStarted = false;
+      bool attachmentLockBusy = false;
+      if (state != nullptr && claimed && authenticated)
+      {
+        const bool locked = attachmentCommitMutex != nullptr &&
+            xSemaphoreTake(attachmentCommitMutex, 0) == pdTRUE;
+        attachmentLockBusy = attachmentCommitMutex != nullptr && !locked;
+        if (!attachmentLockBusy) importStarted = messageBoard.beginImport(total);
+        if (locked) xSemaphoreGive(attachmentCommitMutex);
+      }
       if (state == nullptr || !claimed || !authenticated ||
-          !messageBoard.beginImport(total))
+          !importStarted)
       {
         if (claimed)
         {
@@ -2223,6 +2488,10 @@ void registerRoutes()
           else if (!authenticated)
           {
             state->error = "admin_required";
+          }
+          else if (attachmentLockBusy)
+          {
+            state->error = "board_busy";
           }
         }
       }
@@ -2334,6 +2603,7 @@ void registerRoutes()
     if (reset)
     {
       markBoardChanged(true);
+      requestAttachmentCleanup();
     }
     request->send(reset ? 200 : 500,
                   "application/json",
@@ -2493,6 +2763,7 @@ void registerRoutes()
       return;
     }
     markBoardChanged(true);
+    requestAttachmentCleanup();
     request->send(200, "application/json", "{\"formatted\":true,\"messages\":0}");
   });
 
@@ -2620,6 +2891,307 @@ void registerRoutes()
              deviceTimeSourceName(),
              static_cast<long long>(valid ? time(nullptr) : 0));
     request->send(200, "application/json", response);
+  });
+
+  server.on("/msg-board/api/attachments/status", HTTP_GET, [](AsyncWebServerRequest* request)
+  {
+    const bool mounted = sdAttachmentStorage.mountedAtStartup();
+    request->send(200, "application/json", mounted
+        ? (attachmentCommitMutex != nullptr
+            ? "{\"mounted_at_startup\":true,\"available\":true}"
+            : "{\"mounted_at_startup\":true,\"available\":false}")
+        : "{\"mounted_at_startup\":false,\"available\":false}");
+  });
+
+  server.on("/msg-board/api/attachments/upload", HTTP_POST,
+    [](AsyncWebServerRequest* request)
+    {
+      AttachmentUploadState* state = static_cast<AttachmentUploadState*>(request->_tempObject);
+      SdAttachmentStorage::Result result = state == nullptr
+          ? SdAttachmentStorage::Result::Invalid
+          : state->started && !state->finished
+              ? SdAttachmentStorage::Result::IoError : state->result;
+      if (state == nullptr && request->hasHeader("Content-Length") &&
+          request->contentLength() == 0 &&
+          request->hasParam("id") && request->hasParam("part") &&
+          request->getParam("part")->value() == "data")
+      {
+        if (attachmentCommitMutex == nullptr)
+          result = SdAttachmentStorage::Result::Unavailable;
+        else if (xSemaphoreTake(attachmentCommitMutex, 0) != pdTRUE)
+          result = SdAttachmentStorage::Result::Busy;
+        else
+        {
+          result = sdAttachmentStorage.beginUpload(
+              request->getParam("id")->value().c_str(), false, 0);
+          if (result == SdAttachmentStorage::Result::Ok)
+            result = sdAttachmentStorage.finishUpload();
+          xSemaphoreGive(attachmentCommitMutex);
+        }
+      }
+      if (state != nullptr && state->started && !state->finished)
+      {
+        sdAttachmentStorage.abortUpload();
+        if (state->lockHeld) xSemaphoreGive(attachmentCommitMutex);
+      }
+      free(state);
+      request->_tempObject = nullptr;
+      if (result == SdAttachmentStorage::Result::Ok)
+        request->send(201, "application/json", "{\"uploaded\":true}");
+      else if (result == SdAttachmentStorage::Result::Unavailable)
+        request->send(503, "application/json", "{\"error\":\"sd_unavailable\"}");
+      else if (result == SdAttachmentStorage::Result::Busy)
+        request->send(503, "application/json", "{\"error\":\"upload_busy\"}");
+      else if (result == SdAttachmentStorage::Result::Exists)
+        request->send(409, "application/json", "{\"error\":\"attachment_exists\"}");
+      else if (result == SdAttachmentStorage::Result::Full)
+        request->send(507, "application/json", "{\"error\":\"staging_full\"}");
+      else if (result == SdAttachmentStorage::Result::IoError)
+        request->send(500, "application/json", "{\"error\":\"upload_failed\"}");
+      else
+        request->send(400, "application/json", "{\"error\":\"invalid_upload\"}");
+    }, nullptr,
+    [](AsyncWebServerRequest* request, uint8_t* data, size_t length, size_t index, size_t total)
+    {
+      if (index == 0)
+      {
+        void* memory = calloc(1, sizeof(AttachmentUploadState));
+        AttachmentUploadState* state = memory == nullptr ? nullptr
+            : new (memory) AttachmentUploadState();
+        request->_tempObject = state;
+        if (state == nullptr) return;
+        request->onDisconnect([request]()
+        {
+          AttachmentUploadState* state =
+              static_cast<AttachmentUploadState*>(request->_tempObject);
+          if (state != nullptr && state->started && !state->finished)
+          {
+            sdAttachmentStorage.abortUpload();
+            state->finished = true;
+            if (state->lockHeld)
+            {
+              xSemaphoreGive(attachmentCommitMutex);
+              state->lockHeld = false;
+            }
+          }
+        });
+        if (!request->hasParam("id") || !request->hasParam("part")) return;
+        if (attachmentCommitMutex == nullptr)
+        {
+          state->result = SdAttachmentStorage::Result::Unavailable;
+          return;
+        }
+        const String id = request->getParam("id")->value();
+        const String part = request->getParam("part")->value();
+        if (part != "data" && part != "preview") return;
+        if (xSemaphoreTake(attachmentCommitMutex, 0) != pdTRUE)
+        {
+          state->result = SdAttachmentStorage::Result::Busy;
+          return;
+        }
+        state->lockHeld = true;
+        state->result = sdAttachmentStorage.beginUpload(
+            id.c_str(), part == "preview", total);
+        state->started = state->result == SdAttachmentStorage::Result::Ok;
+        if (!state->started)
+        {
+          xSemaphoreGive(attachmentCommitMutex);
+          state->lockHeld = false;
+        }
+      }
+      AttachmentUploadState* state = static_cast<AttachmentUploadState*>(request->_tempObject);
+      if (state == nullptr || !state->started || state->finished) return;
+      state->result = sdAttachmentStorage.appendUpload(data, length, index);
+      if (state->result != SdAttachmentStorage::Result::Ok)
+      {
+        sdAttachmentStorage.abortUpload();
+        state->finished = true;
+        if (state->lockHeld)
+        {
+          xSemaphoreGive(attachmentCommitMutex);
+          state->lockHeld = false;
+        }
+      }
+      else if (index + length == total)
+      {
+        state->result = sdAttachmentStorage.finishUpload();
+        state->finished = true;
+        if (state->lockHeld)
+        {
+          xSemaphoreGive(attachmentCommitMutex);
+          state->lockHeld = false;
+        }
+      }
+    });
+
+  server.on("/msg-board/api/attachments/staged", HTTP_DELETE, [](AsyncWebServerRequest* request)
+  {
+    if (!request->hasParam("id") ||
+        !AttachmentReferences::validId(request->getParam("id")->value().c_str()))
+    {
+      request->send(400, "application/json", "{\"error\":\"invalid_attachment\"}");
+      return;
+    }
+    if (!sdAttachmentStorage.mountedAtStartup())
+    {
+      request->send(503, "application/json", "{\"error\":\"sd_unavailable\"}");
+      return;
+    }
+    if (attachmentCommitMutex == nullptr ||
+        xSemaphoreTake(attachmentCommitMutex, 0) != pdTRUE)
+    {
+      request->send(503, "application/json", "{\"error\":\"board_busy\"}");
+      return;
+    }
+    const bool removed = sdAttachmentStorage.discard(request->getParam("id")->value().c_str());
+    xSemaphoreGive(attachmentCommitMutex);
+    request->send(removed ? 200 : 500, "application/json",
+        removed ? "{\"discarded\":true}" : "{\"error\":\"discard_failed\"}");
+  });
+
+  server.on("/msg-board/api/attachments/staged", HTTP_GET, [](AsyncWebServerRequest* request)
+  {
+    if (!request->hasParam("id") || !request->hasParam("part") ||
+        !AttachmentReferences::validId(request->getParam("id")->value().c_str()))
+    {
+      request->send(400, "application/json", "{\"error\":\"invalid_attachment\"}");
+      return;
+    }
+    if (!sdAttachmentStorage.mountedAtStartup())
+    {
+      request->send(503, "application/json", "{\"error\":\"sd_unavailable\"}");
+      return;
+    }
+    const String part = request->getParam("part")->value();
+    if (part != "data" && part != "preview")
+    {
+      request->send(400, "application/json", "{\"error\":\"invalid_attachment\"}");
+      return;
+    }
+    if (attachmentCommitMutex == nullptr ||
+        xSemaphoreTake(attachmentCommitMutex, 0) != pdTRUE)
+    {
+      request->send(503, "application/json", "{\"error\":\"board_busy\"}");
+      return;
+    }
+    size_t size = 0;
+    const bool found = sdAttachmentStorage.stagedSize(
+        request->getParam("id")->value().c_str(), part == "preview", size);
+    xSemaphoreGive(attachmentCommitMutex);
+    if (!found)
+    {
+      request->send(404, "application/json", "{\"error\":\"attachment_unavailable\"}");
+      return;
+    }
+    char response[48];
+    snprintf(response, sizeof(response), "{\"size\":%lu}", static_cast<unsigned long>(size));
+    request->send(200, "application/json", response);
+  });
+
+  server.on("/msg-board/api/attachments/file", HTTP_GET, [](AsyncWebServerRequest* request)
+  {
+    if (!sdAttachmentStorage.mountedAtStartup())
+    {
+      request->send(503, "text/plain", "SD storage unavailable");
+      return;
+    }
+    if (!request->hasParam("id"))
+    {
+      request->send(400, "text/plain", "Missing attachment ID");
+      return;
+    }
+    const String id = request->getParam("id")->value();
+    const bool preview = request->hasParam("preview");
+    const bool inlineImage = preview || request->hasParam("image");
+    char filename[96];
+    if (!SdAttachmentStorage::path(filename, sizeof(filename), id.c_str(), preview, "file"))
+    {
+      request->send(404, "text/plain", "Attachment unavailable");
+      return;
+    }
+    if (attachmentCommitMutex == nullptr ||
+        xSemaphoreTake(attachmentCommitMutex, 0) != pdTRUE)
+    {
+      request->send(503, "text/plain", "SD storage busy");
+      return;
+    }
+    const std::shared_ptr<AttachmentMutexLease> sdLease =
+        std::make_shared<AttachmentMutexLease>(attachmentCommitMutex);
+    if (!sdAttachmentStorage.committed(id.c_str(), preview))
+    {
+      request->send(404, "text/plain", "Attachment unavailable");
+      return;
+    }
+    const char* contentType = "application/octet-stream";
+    bool emptyFile = false;
+    if (inlineImage)
+    {
+      File file = SD.open(filename, FILE_READ);
+      uint8_t header[12]{};
+      const size_t count = file ? file.read(header, sizeof(header)) : 0;
+      if (file) file.close();
+      if (count >= 3 && header[0] == 0xff && header[1] == 0xd8 && header[2] == 0xff)
+        contentType = "image/jpeg";
+      else if (!preview && count >= 8 &&
+               memcmp(header, "\x89PNG\r\n\x1a\n", 8) == 0)
+        contentType = "image/png";
+      else if (!preview && count >= 12 &&
+               memcmp(header, "RIFF", 4) == 0 && memcmp(header + 8, "WEBP", 4) == 0)
+        contentType = "image/webp";
+      else
+      {
+        request->send(415, "text/plain", "Unsupported image");
+        return;
+      }
+    }
+    else
+    {
+      File file = SD.open(filename, FILE_READ);
+      if (!file)
+      {
+        request->send(500, "text/plain", "Could not open attachment");
+        return;
+      }
+      emptyFile = file.size() == 0;
+      file.close();
+    }
+    AsyncWebServerResponse* response = nullptr;
+    if (emptyFile)
+      response = request->beginResponse(200, contentType, "");
+    else
+    {
+      // AsyncFileResponse always adds its own Content-Disposition, and browsers reject
+      // duplicates, so attachments are streamed from the open file instead.
+      auto file = std::make_shared<File>(SD.open(filename, FILE_READ));
+      if (*file)
+      {
+        const size_t size = file->size();
+        response = request->beginResponse(contentType, size,
+          [file, sdLease](uint8_t* buffer, size_t maxLen, size_t index) -> size_t
+          {
+            if (!file->seek(index)) return 0;
+            return file->read(buffer, maxLen);
+          });
+      }
+    }
+    if (response == nullptr)
+    {
+      request->send(500, "text/plain", "Could not open attachment");
+      return;
+    }
+    response->addHeader("X-Content-Type-Options", "nosniff");
+    response->addHeader("Cache-Control", "private, max-age=86400");
+    char fallback[32];
+    snprintf(fallback, sizeof(fallback), "attachment-%.8s%s",
+             id.c_str(), preview ? "-preview.jpg" : "");
+    const String requested = request->hasParam("name") ? request->getParam("name")->value() : "";
+    const std::string disposition =
+        AttachmentFilename::disposition(requested.c_str(), fallback, inlineImage);
+    response->addHeader("Content-Disposition", disposition.c_str());
+    const uint32_t ackTimeout = request->client()->getAckTimeout();
+    if (ackTimeout != 0 && ackTimeout < ReolinkCamera::IMAGE_ACK_TIMEOUT_MS)
+      request->client()->setAckTimeout(ReolinkCamera::IMAGE_ACK_TIMEOUT_MS);
+    request->send(response);
   });
 
   server.on("/msg-board/api/time", HTTP_POST, [](AsyncWebServerRequest* request)
@@ -2928,12 +3500,21 @@ void setup()
   {
     Serial.println("ERROR: Could not initialize the FFat message board");
   }
+  if (sdAttachmentStorage.begin() && !sdAttachmentStorage.cleanup(nullptr, 0, true))
+    Serial.println("Could not clean interrupted SD uploads");
   if (!meshScores.begin())
   {
     Serial.println("ERROR: Could not initialize Mesh Invaders highscore storage");
   }
   clientTimeMutex = xSemaphoreCreateMutex();
   adminMutex = xSemaphoreCreateMutex();
+  attachmentCommitMutex = xSemaphoreCreateMutex();
+  if (attachmentCommitMutex == nullptr)
+  {
+    Serial.println("ERROR: Could not create the SD attachment mutex");
+  }
+  if (messageBoard.ready() && messageBoard.startupStorageIntact())
+    requestAttachmentCleanup();
   if (adminMutex == nullptr)
   {
     Serial.println("ERROR: Could not create the admin session mutex; administrator login is disabled");
@@ -3166,6 +3747,17 @@ void loop()
 
   if (displayAvailable)
   {
+    // Card statistics are cached: the SD driver is shared with the web server, so the OLED
+    // only reads them and a refresh is skipped while an upload or commit is running.
+    if (sdAttachmentStorage.mountedAtStartup() &&
+        (!sdStatsValid || now - lastSdStatsRefresh >= SD_STATS_INTERVAL_MS) &&
+        attachmentCommitMutex != nullptr && !sdAttachmentStorage.uploadActive() &&
+        xSemaphoreTake(attachmentCommitMutex, 0) == pdTRUE)
+    {
+      sdStatsValid = sdAttachmentStorage.refreshStats() || sdStatsValid;
+      lastSdStatsRefresh = now;
+      xSemaphoreGive(attachmentCommitMutex);
+    }
     // Refresh the cached latest post only when a write changes the board revision.
     const uint32_t currentRevision = currentBoardRevision();
     const bool boardChanged = currentRevision != displayedBoardRevision;

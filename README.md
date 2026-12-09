@@ -12,6 +12,7 @@ An experimental lightweight local web server for the **AREDN (Amateur Radio Emer
 * HTTP responses use `Connection: close` to free TCP sockets promptly.
 * Messages are stored as validated fixed-size binary records in FFat. JSON is used for import and export.
 * Messages support Green, Orange (warning), and Red (emergency) priorities, with browser-side rendering and filtering.
+* An optional SPI SD card stores message attachments; the text board works without it.
 * All service pages synchronize the device clock from the visiting browser; the message board also periodically corrects clock drift.
 * The camera snapshot is fetched once every 30 seconds by a background task, independently of the number of viewers.
 * Radio Tools provides browser-side Maidenhead locator and radio link-budget calculators without additional ESP32 processing.
@@ -24,7 +25,7 @@ An experimental lightweight local web server for the **AREDN (Amateur Radio Emer
 
 ## Hardware
 
-The optional SSD1306 OLED uses the board's default I2C interface and address `0x3C`. When connected, it cycles every five seconds through four screens: main server status, a large two-line IP address, the newest message, and camera status. The camera screen shows the snapshot age and actual JPEG dimensions, the measured interval between the last two successful snapshots, the next requested resolution, and the duration and bytes received in the last camera fetch (including failed attempts). Until two snapshots have been received, the measured refresh interval is shown as waiting. The main screen shows the router connection state and Wi-Fi signal strength. If no router Wi-Fi credentials are saved, the OLED displays the setup access point name, password, and setup URL. The web service can also run without the OLED.
+The optional SSD1306 OLED uses the board's default I2C interface and address `0x3C`. When connected, it cycles every five seconds through five screens: main server status, a large two-line IP address, the newest message, SD attachment status, and camera status. The SD screen shows whether a card was detected at startup (otherwise it asks to insert a card and restart), the free and total card size, the attachment file count, their total size, and pending staged parts. These values are cached and refreshed at most once a minute, and not while an upload or commit is running. The camera screen shows the snapshot age and actual JPEG dimensions, the measured interval between the last two successful snapshots, the next requested resolution, and the duration and bytes received in the last camera fetch (including failed attempts). Until two snapshots have been received, the measured refresh interval is shown as waiting. The main screen shows the router connection state and Wi-Fi signal strength. If no router Wi-Fi credentials are saved, the OLED displays the setup access point name, password, and setup URL. The web service can also run without the OLED.
 
 On the Nano ESP32, the built-in RGB LED independently indicates the age of the latest successful camera snapshot: green through 35 seconds, blue over 35 through 45 seconds, and red thereafter. It turns green when a new image arrives and stays off until the first image is received or when camera settings are cleared. This is the current snapshot age, not the measured refresh interval shown on the OLED. The LED uses the board's active-low `LED_RED`, `LED_GREEN`, and `LED_BLUE` pins (14, 15, and 16 with the default Arduino pin numbering); other boards do not use these pins.
 
@@ -114,6 +115,16 @@ The list is stored in ESP32 Preferences/NVS and survives normal reboots and FFat
 
 The board supports message submission, priority filtering, search, and administrative editing and import/export. Messages persist in FFat across restarts.
 
+An optional SPI SD card stores attachments separately from the messages. On the Nano ESP32, connect CS to D10, MOSI to D11, MISO to D12, and SCK to D13. Use a module and power supply compatible with 3.3 V signals and a FAT32-formatted card. For a module that supports both 3.3 V and 5 V operation, such as an Adafruit SD module, use the Nano ESP32's 3V3 supply directly, not 5 V. Check the module's documentation for the correct 3.3 V power pin and supply requirements. The firmware does not format the card. Insert it before starting the device; shut down before removing or replacing it. Card status is determined at startup, not continuously.
+
+<img src="https://github.com/jurgen178/aredn-services/blob/main/doc/DSC_3755.JPG" alt="Nano ESP32 with SD card module" width="500">
+
+Without a mounted card, attachment controls are hidden and text messages continue to work. A stored attachment whose card is unavailable, or whose image fails to load, is shown as a plain dimmed `📎 name (unavailable)` placeholder. With a card, select up to four files per message, each at most 5 MiB. JPEG, PNG, and WebP images can also be placed at the cursor with **Insert image at cursor**; otherwise attachments appear after the text. Only a thumbnail is loaded initially; click it to load and expand the stored image within the message, then click again to return to the thumbnail. The expanded image is limited to the message width and can be saved using the browser's image menu where supported. For each selected image, choose either a resized JPEG or the original. Resizing flattens transparency to white and aims for at most 200 KiB and 1280 pixels on the longest side. The original is retained only when it fits the 5 MiB limit. Other files, including other image formats, have download links.
+
+The board stores attachment references as Markdown-like text such as `![map](attachment:0123456789abcdef0123456789abcdef)`. The label supplies the suggested filename when saving an attachment or image; preview images use a `-preview.jpg` suffix. Labels can be edited, and uploaded names are sanitized and limited to 64 characters, so they may differ from the original filename. Images resized during upload use a `.jpg` extension. The references count toward the message's 1024-byte UTF-8 limit. Administrators can add, remove, and reposition attachments while editing a message. The board deletes unreferenced managed files after successful edits, deletions, resets, and imports, and at a normal startup when the message store was loaded intact. If the internal store needed startup repair, automatic startup cleanup is skipped to avoid deleting potentially recoverable files. Interrupted or abandoned staged uploads are cleaned at startup. Up to 64 staged file parts can be waiting at once; if that limit is reached, remove pending files or restart to clean abandoned uploads.
+
+**The JSON export does not contain attachment files.** It contains the text references only. Back up the SD card's `board-attachments/files` directory separately along with the JSON export; shut down the device before removing the card. Resetting the board or importing a different archive can remove files no longer referenced by the installed messages, so keep a separate SD backup before those operations.
+
 ### Camera Snapshot
 
 The Camera Snapshot page shows a still JPEG image, refreshed about every 30 seconds. Beside its age, it shows the megapixels of the displayed image. Its preview can be expanded to fullscreen in supported browsers. The SVG overlay is drawn in each visitor's browser and remains separate from the camera JPEG.
@@ -154,6 +165,10 @@ Supported import fields are `id`, `date` in UTC ISO-8601 format (`YYYY-MM-DDTHH:
 * `GET /msg-board/api/messages/export.json` downloads the complete board as JSON; it requires an admin session.
 * `GET /msg-board/api/time` returns the current device clock state.
 * `POST /msg-board/api/time` sets the device time manually using form field `epoch`; it requires an admin session.
+* `GET /msg-board/api/attachments/status` reports `mounted_at_startup` and whether attachment operations are `available`; it does not detect card removal after startup.
+* `POST /msg-board/api/attachments/upload?id=<id>&part=data|preview` uploads a raw file part. IDs are 32 lowercase hexadecimal characters; data is limited to 5 MiB and previews to 32 KiB. Only one part is uploaded at a time. Uploads are staged until a message referencing the ID is accepted.
+* `GET /msg-board/api/attachments/staged?id=<id>&part=data|preview` returns the staged part's byte count; `DELETE /msg-board/api/attachments/staged?id=<id>` discards staged parts.
+* `GET /msg-board/api/attachments/file?id=<id>` downloads an accepted file. Add `preview=1` for the JPEG thumbnail or `image=1` for an inline JPEG, PNG, or WebP image.
 
 Example response from `GET /msg-board/api/messages`:
 
@@ -245,6 +260,8 @@ The service uses plain HTTP and is intended for a trusted local AREDN network. I
 ```
 
 The device clock must already be valid before running the posting stage. The script requires PowerShell and network access to the device.
+
+Attachment tests can run without a card: `node --test test\board-attachments-test.js` exercises the browser logic. `test\sd-attachment-storage-test.cpp` uses fake SD and SPI objects under `test\sd-stubs`; `test\attachment-references-test.cpp` and `test\attachment-retry-test.cpp` cover reference and retry logic. These simulations do not replace testing the SPI wiring, card, power supply, and transfers on hardware.
 
 ## Articles & Write-ups
 Check out my upcoming blog articles for detailed tutorials and step-by-step guides (working drafts):

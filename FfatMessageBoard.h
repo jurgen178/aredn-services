@@ -121,6 +121,7 @@ public:
 
   bool loadMessages()
   {
+    startupStorageIntact_ = false;
     if (index_ == nullptr)
     {
       const size_t storageCapacity = FFat.totalBytes() / sizeof(DiskRecord);
@@ -267,8 +268,11 @@ public:
     }
 
     nextId_ = highestId == UINT32_MAX ? 1 : highestId + 1;
+    startupStorageIntact_ = !needsRepair;
     return true;
   }
+
+  bool startupStorageIntact() const { return startupStorageIntact_; }
 
   bool ready() const
   {
@@ -766,6 +770,19 @@ public:
   bool readAtExclusive(File& file, uint32_t index, Message& message) const
   {
     return readAtUnlocked(file, index, message);
+  }
+
+  bool readById(uint32_t id, Message& message) const
+  {
+    if (id == 0 || mutex_ == nullptr || xSemaphoreTake(mutex_, portMAX_DELAY) != pdTRUE)
+      return false;
+    const uint32_t position = firstIndexAfter(id - 1);
+    File file;
+    const bool found = position < messageCount_ && index_[position].id == id &&
+        openReaderUnlocked(file) && readAtUnlocked(file, position, message);
+    if (file) file.close();
+    xSemaphoreGive(mutex_);
+    return found;
   }
 
   // Fetch the newest message under one lock so its file and index position stay consistent.
@@ -1523,6 +1540,7 @@ private:
   size_t indexCapacity_ = 0;
   volatile bool storageBusy_ = false;
   uint32_t nextId_ = 1;
+  bool startupStorageIntact_ = false;
   uint32_t messageCount_ = 0;
   // Read without the mutex by writers while the import worker parses.
   std::atomic<bool> importInProgress_{false};
