@@ -157,7 +157,20 @@ public:
     if (!uploadActive_.load() || !uploadFile_ || data == nullptr || length == 0 ||
         offset != uploadReceived_ || length > uploadExpected_ - uploadReceived_)
       return Result::Invalid;
-    if (uploadFile_.write(data, length) != length) return Result::IoError;
+    // Work around intermittent multi-sector write failures observed with Arduino Nano ESP32
+    // core 2.0.18-arduino.5. Sub-sector writes keep FatFs on the single-sector path.
+    // The current upstream SD driver waits after the stop token before checking card status:
+    // https://github.com/espressif/arduino-esp32/blob/master/libraries/SD/src/sd_diskio.cpp
+    // Re-evaluate this workaround when the Nano core includes that change.
+    constexpr size_t MAX_WRITE_PIECE = 256;
+    size_t written = 0;
+    while (written < length)
+    {
+      const size_t piece = length - written < MAX_WRITE_PIECE ? length - written : MAX_WRITE_PIECE;
+      if (uploadFile_.write(data + written, piece) != piece) break;
+      written += piece;
+    }
+    if (written != length) return Result::IoError;
     uploadReceived_ += length;
     return Result::Ok;
   }

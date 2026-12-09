@@ -50,6 +50,18 @@ int main()
   assert(storage.promote(id, false) && storage.committed(id, false));
   assert(storage.rollback(id, false) && storage.staged(id, false));
 
+  constexpr char largeId[] = "2123456789abcdef0123456789abcdef";
+  std::vector<uint8_t> largeBytes(1027);
+  for (size_t i = 0; i < largeBytes.size(); ++i)
+    largeBytes[i] = static_cast<uint8_t>(i);
+  SD.maxWriteLength = 256;
+  assert(storage.beginUpload(largeId, false, largeBytes.size()) == Result::Ok);
+  assert(storage.appendUpload(largeBytes.data(), largeBytes.size(), 0) == Result::Ok);
+  assert(storage.finishUpload() == Result::Ok);
+  assert(SD.files["/board-attachments/staging/2123456789abcdef0123456789abcdef.data.stage"] == largeBytes);
+  assert(storage.discard(largeId));
+  SD.maxWriteLength = SIZE_MAX;
+
   assert(storage.beginUpload(id, true, 3) == Result::Ok);
   assert(storage.appendUpload(bytes, 2, 0) == Result::Ok);
   storage.abortUpload();
