@@ -196,6 +196,27 @@ async function main() {
   assert.match(edited.text, /!\[photo\]\(attachment:/);
   assert.match(edited.text, /\[new.txt\]\(attachment:/);
 
+  const failedEditRequestStart = requests.length;
+  overrideFetch = async (url, options) => {
+    if (url.includes('/attachments/upload?'))
+      return { ok: true, status: 201, json: async () => ({ uploaded: true }) };
+    if (url.includes('/admin/message?id=9'))
+      return { ok: false, status: 400, json: async () => ({}) };
+    if (options?.method === 'DELETE')
+      return { ok: true, status: 200, json: async () => ({ discarded: true }) };
+    throw new Error(`unexpected request: ${url}`);
+  };
+  const failedEdit = run(`editMessage({ i: 9, u: 'N0CALL', m: 'old message', p: 'green' })`);
+  await Promise.resolve();
+  element('editAttachmentFiles').files = [{ name: 'failed.txt', type: 'text/plain', size: 12 }];
+  await element('editAttachmentFiles').handlers.change();
+  await element('editForm').handlers.submit({ preventDefault() {} });
+  await failedEdit;
+  assert.ok(requests.slice(failedEditRequestStart)
+    .some(request => request.options?.method === 'DELETE'),
+  'staged attachments are discarded when an edit is rejected');
+  overrideFetch = null;
+
   run(`selectedAttachments = [{
     id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', name: 'retry.txt',
     file: new Blob(['abc']), preview: null, image: false

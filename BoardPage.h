@@ -1571,9 +1571,31 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       }
     }
 
+    async function discardStagedAttachments(attachments) {
+      let failed = false;
+      for (const attachment of attachments) {
+        if (!attachment.dataUploaded && !attachment.previewUploaded &&
+            !attachment.dataUploadedUncertain && !attachment.previewUploadedUncertain) continue;
+        try {
+          const response = await fetch(`${API_BASE}/attachments/staged?id=${attachment.id}`,
+            { method: 'DELETE' });
+          if (!response.ok) throw new Error('Discard failed');
+          attachment.dataUploaded = false;
+          attachment.previewUploaded = false;
+          attachment.dataUploadedUncertain = false;
+          attachment.previewUploadedUncertain = false;
+        } catch (error) {
+          failed = true;
+        }
+      }
+      if (failed)
+        setAdminError('Could not remove a temporary attachment; it will be cleaned up on restart.');
+    }
+
     async function editMessage(message) {
       const values = await openEditDialog(message);
       if (values === null) return;
+      const attachmentsToDiscard = editAttachments;
       showOperationDialog('Saving message', 'The board is writing the updated message.');
       try {
         const response = await fetch(`${API_BASE}/admin/message?id=${message.i}`, {
@@ -1586,11 +1608,13 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           })
         });
         if (response.status === 401) {
+          await discardStagedAttachments(attachmentsToDiscard);
           setAdminState(false, 'Your admin session has expired.');
           return;
         }
         if (response.status === 409) {
           const data = await response.json().catch(() => ({}));
+          await discardStagedAttachments(attachmentsToDiscard);
           if (data.error === 'board_busy') {
             await waitForOtherAdminMutation();
           } else {
@@ -1605,11 +1629,14 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             return;
           }
           if (outcome.state !== 'done') {
+            if (outcome.state !== 'unauthorized')
+              await discardStagedAttachments(attachmentsToDiscard);
             setAdminError('The message could not be edited.');
             return;
           }
         }
         if (!response.ok) {
+          await discardStagedAttachments(attachmentsToDiscard);
           setAdminError('The message could not be edited.');
           return;
         }
@@ -1641,17 +1668,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     });
 
     editCancelButton.addEventListener('click', async () => {
-      for (const attachment of editAttachments) {
-        if (!attachment.dataUploaded && !attachment.previewUploaded &&
-            !attachment.dataUploadedUncertain && !attachment.previewUploadedUncertain) continue;
-        try {
-          const response = await fetch(`${API_BASE}/attachments/staged?id=${attachment.id}`,
-            { method: 'DELETE' });
-          if (!response.ok) throw new Error('Discard failed');
-        } catch (error) {
-          setAdminError('Could not remove a temporary attachment; it will be cleaned up on restart.');
-        }
-      }
+      await discardStagedAttachments(editAttachments);
       closeEditDialog(null);
     });
 

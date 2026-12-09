@@ -196,7 +196,19 @@ struct AttachmentUploadState
 {
   bool started = false;
   bool finished = false;
+  bool lockHeld = false;
   SdAttachmentStorage::Result result = SdAttachmentStorage::Result::Invalid;
+};
+
+struct AttachmentMutexLease
+{
+  explicit AttachmentMutexLease(SemaphoreHandle_t mutex) : mutex(mutex) {}
+  ~AttachmentMutexLease()
+  {
+    if (mutex != nullptr) xSemaphoreGive(mutex);
+  }
+
+  SemaphoreHandle_t mutex;
 };
 
 void drawDisplayLine(uint8_t row, const char* label, const char* value)
@@ -2904,13 +2916,24 @@ void registerRoutes()
           request->hasParam("id") && request->hasParam("part") &&
           request->getParam("part")->value() == "data")
       {
-        result = attachmentCommitMutex == nullptr ? SdAttachmentStorage::Result::Unavailable
-            : sdAttachmentStorage.beginUpload(request->getParam("id")->value().c_str(), false, 0);
-        if (result == SdAttachmentStorage::Result::Ok)
-          result = sdAttachmentStorage.finishUpload();
+        if (attachmentCommitMutex == nullptr)
+          result = SdAttachmentStorage::Result::Unavailable;
+        else if (xSemaphoreTake(attachmentCommitMutex, 0) != pdTRUE)
+          result = SdAttachmentStorage::Result::Busy;
+        else
+        {
+          result = sdAttachmentStorage.beginUpload(
+              request->getParam("id")->value().c_str(), false, 0);
+          if (result == SdAttachmentStorage::Result::Ok)
+            result = sdAttachmentStorage.finishUpload();
+          xSemaphoreGive(attachmentCommitMutex);
+        }
       }
       if (state != nullptr && state->started && !state->finished)
+      {
         sdAttachmentStorage.abortUpload();
+        if (state->lockHeld) xSemaphoreGive(attachmentCommitMutex);
+      }
       free(state);
       request->_tempObject = nullptr;
       if (result == SdAttachmentStorage::Result::Ok)
@@ -2945,6 +2968,11 @@ void registerRoutes()
           {
             sdAttachmentStorage.abortUpload();
             state->finished = true;
+            if (state->lockHeld)
+            {
+              xSemaphoreGive(attachmentCommitMutex);
+              state->lockHeld = false;
+            }
           }
         });
         if (!request->hasParam("id") || !request->hasParam("part")) return;
@@ -2956,9 +2984,20 @@ void registerRoutes()
         const String id = request->getParam("id")->value();
         const String part = request->getParam("part")->value();
         if (part != "data" && part != "preview") return;
+        if (xSemaphoreTake(attachmentCommitMutex, 0) != pdTRUE)
+        {
+          state->result = SdAttachmentStorage::Result::Busy;
+          return;
+        }
+        state->lockHeld = true;
         state->result = sdAttachmentStorage.beginUpload(
             id.c_str(), part == "preview", total);
         state->started = state->result == SdAttachmentStorage::Result::Ok;
+        if (!state->started)
+        {
+          xSemaphoreGive(attachmentCommitMutex);
+          state->lockHeld = false;
+        }
       }
       AttachmentUploadState* state = static_cast<AttachmentUploadState*>(request->_tempObject);
       if (state == nullptr || !state->started || state->finished) return;
@@ -2967,11 +3006,21 @@ void registerRoutes()
       {
         sdAttachmentStorage.abortUpload();
         state->finished = true;
+        if (state->lockHeld)
+        {
+          xSemaphoreGive(attachmentCommitMutex);
+          state->lockHeld = false;
+        }
       }
       else if (index + length == total)
       {
         state->result = sdAttachmentStorage.finishUpload();
         state->finished = true;
+        if (state->lockHeld)
+        {
+          xSemaphoreGive(attachmentCommitMutex);
+          state->lockHeld = false;
+        }
       }
     });
 
@@ -3019,9 +3068,17 @@ void registerRoutes()
       request->send(400, "application/json", "{\"error\":\"invalid_attachment\"}");
       return;
     }
+    if (attachmentCommitMutex == nullptr ||
+        xSemaphoreTake(attachmentCommitMutex, 0) != pdTRUE)
+    {
+      request->send(503, "application/json", "{\"error\":\"board_busy\"}");
+      return;
+    }
     size_t size = 0;
-    if (!sdAttachmentStorage.stagedSize(request->getParam("id")->value().c_str(),
-                                        part == "preview", size))
+    const bool found = sdAttachmentStorage.stagedSize(
+        request->getParam("id")->value().c_str(), part == "preview", size);
+    xSemaphoreGive(attachmentCommitMutex);
+    if (!found)
     {
       request->send(404, "application/json", "{\"error\":\"attachment_unavailable\"}");
       return;
@@ -3047,8 +3104,20 @@ void registerRoutes()
     const bool preview = request->hasParam("preview");
     const bool inlineImage = preview || request->hasParam("image");
     char filename[96];
-    if (!SdAttachmentStorage::path(filename, sizeof(filename), id.c_str(), preview, "file") ||
-        !sdAttachmentStorage.committed(id.c_str(), preview))
+    if (!SdAttachmentStorage::path(filename, sizeof(filename), id.c_str(), preview, "file"))
+    {
+      request->send(404, "text/plain", "Attachment unavailable");
+      return;
+    }
+    if (attachmentCommitMutex == nullptr ||
+        xSemaphoreTake(attachmentCommitMutex, 0) != pdTRUE)
+    {
+      request->send(503, "text/plain", "SD storage busy");
+      return;
+    }
+    const std::shared_ptr<AttachmentMutexLease> sdLease =
+        std::make_shared<AttachmentMutexLease>(attachmentCommitMutex);
+    if (!sdAttachmentStorage.committed(id.c_str(), preview))
     {
       request->send(404, "text/plain", "Attachment unavailable");
       return;
@@ -3098,7 +3167,7 @@ void registerRoutes()
       {
         const size_t size = file->size();
         response = request->beginResponse(contentType, size,
-          [file](uint8_t* buffer, size_t maxLen, size_t index) -> size_t
+          [file, sdLease](uint8_t* buffer, size_t maxLen, size_t index) -> size_t
           {
             if (!file->seek(index)) return 0;
             return file->read(buffer, maxLen);
