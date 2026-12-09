@@ -15,6 +15,7 @@ function makeElement(tag) {
     textContent: '', files: [], selectionStart: 0, selectionEnd: 0,
     classList: { toggle() {}, add() {}, remove() {} },
     append(...children) { this.children.push(...children); },
+    replaceWith(node) { this.replacement = node; },
     replaceChildren(...children) { this.children = children; },
     querySelectorAll(selector) {
       return selector === 'button'
@@ -47,6 +48,7 @@ async function main() {
   let nextId = 0;
   let overrideFetch = null;
   let decodeFailure = false;
+  const loaders = [];
   const context = vm.createContext({
     document: {
       getElementById: element,
@@ -56,6 +58,7 @@ async function main() {
       addEventListener() {}
     },
     window: { confirm: () => confirmResize, setTimeout() {} },
+    Image: function () { const image = makeElement('img'); loaders.push(image); return image; },
     crypto: { getRandomValues(bytes) { bytes.fill(++nextId); return bytes; } },
     createImageBitmap: async () => {
       if (decodeFailure) throw new Error('decode failed');
@@ -101,22 +104,32 @@ async function main() {
   const button = fragment.children[0].children[0];
   assert.equal(button.tag, 'button');
   assert.match(button.children[0].src, /preview=1/);
+  assert.equal(new URL(button.children[0].src, 'http://localhost').searchParams.get('name'),
+    'photo-preview.jpg');
   assert.equal(fragment.children[0].children.length, 1, 'images do not have a separate download link');
   assert.equal(button['aria-expanded'], 'false');
   button.handlers.click();
+  assert.match(button.children[0].src, /preview=1/, 'preview stays until the original is loaded');
+  assert.equal(button['aria-busy'], 'true');
+  assert.match(loaders[0].src, /image=1/);
+  assert.equal(new URL(loaders[0].src, 'http://localhost').searchParams.get('name'), 'photo');
+  loaders[0].handlers.load();
   assert.match(button.children[0].src, /image=1/);
+  assert.equal(new URL(button.children[0].src, 'http://localhost').searchParams.get('name'), 'photo');
   assert.equal(button['aria-expanded'], 'true');
   assert.match(button.className, /expanded/);
   const refreshed = run(`renderMarkdown("![photo](attachment:${id})", 1)`).children[0].children[0];
   assert.match(refreshed.children[0].src, /image=1/, 'expanded image stays open on refresh');
   const otherMessage = run(`renderMarkdown("![photo](attachment:${id})", 2)`).children[0].children[0];
   assert.match(otherMessage.children[0].src, /preview=1/, 'other messages remain collapsed');
-  refreshed.children[0].handlers.error();
-  assert.match(refreshed.children[0].alt, /image unavailable/);
   refreshed.handlers.click();
   assert.match(refreshed.children[0].src, /preview=1/);
   assert.equal(refreshed['aria-expanded'], 'false');
   assert.equal(refreshed.children[0].alt, 'photo');
+  const broken = run(`renderMarkdown("![gone](attachment:${id})", 3)`).children[0].children[0];
+  broken.children[0].handlers.error();
+  assert.equal(broken.replacement.className, 'attachment-unavailable');
+  assert.equal(broken.replacement.textContent, '📎 gone (unavailable)');
   const collapsed = run(`renderMarkdown("![photo](attachment:${id})", 1)`).children[0].children[0];
   assert.match(collapsed.children[0].src, /preview=1/, 'collapsed state survives refresh');
   const fileFragment = run(`renderMarkdown("[notes.pdf](attachment:${id})")`);
@@ -124,6 +137,18 @@ async function main() {
   assert.equal(fileLink.tag, 'a');
   assert.match(fileLink.href, /\/attachments\/file\?id=/);
   assert.equal(fileLink.download, 'notes.pdf');
+  assert.equal(new URL(fileLink.href, 'http://localhost').searchParams.get('name'), 'notes.pdf');
+
+  const unicodeImage = run(`renderMarkdown("![München & See.png](attachment:${id})", 4)`)
+    .children[0].children[0];
+  assert.equal(new URL(unicodeImage.children[0].src, 'http://localhost').searchParams.get('name'),
+    'München & See-preview.jpg');
+  unicodeImage.handlers.click();
+  assert.equal(new URL(loaders[1].src, 'http://localhost').searchParams.get('name'),
+    'München & See.png');
+  loaders[1].handlers.load();
+  assert.equal(new URL(unicodeImage.children[0].src, 'http://localhost').searchParams.get('name'),
+    'München & See.png');
 
   await row.children[2].handlers.click();
   assert.equal(run('selectedAttachments.length'), 0);
@@ -131,10 +156,17 @@ async function main() {
   assert.ok(requests.some(request => request.options?.method === 'DELETE'));
 
   confirmResize = false;
-  input.files = [{ name: 'too-big.jpg', type: 'image/jpeg', size: 1024 * 1024 + 1 }];
+  input.files = [{ name: 'too-big.jpg', type: 'image/jpeg', size: 5 * 1024 * 1024 + 1 }];
   await input.handlers.change();
   assert.equal(run('selectedAttachments.length'), 0);
-  assert.match(element('formStatus').textContent, /1 MiB/);
+  assert.match(element('formStatus').textContent, /5 MiB/);
+
+  input.files = [{ name: 'max.pdf', type: 'application/pdf', size: 5 * 1024 * 1024 }];
+  await input.handlers.change();
+  assert.equal(run('selectedAttachments.length'), 1);
+  assert.equal(run('selectedAttachments[0].file.size'), 5 * 1024 * 1024);
+  await element('attachmentList').children[0].children[1].handlers.click();
+  assert.equal(run('selectedAttachments.length'), 0);
 
   const original = { name: 'original.png', type: 'image/png', size: 1000 };
   input.files = [original, { name: 'notes.pdf', type: 'application/pdf', size: 100 }];
@@ -200,7 +232,7 @@ async function main() {
   await run('refreshAttachmentAvailability()');
   assert.equal(element('editAttachmentControls').hidden, true);
   const unavailable = run(`renderMarkdown("[file](attachment:${id})")`);
-  assert.match(unavailable.children[0].children[0].textContent, /unavailable/);
+  assert.equal(unavailable.children[0].children[0].textContent, '📎 file (unavailable)');
   console.log('Board attachment UI tests passed.');
 }
 

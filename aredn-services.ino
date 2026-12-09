@@ -20,6 +20,7 @@
 #include "CameraSetupPage.h"
 #include "FfatMessageBoard.h"
 #include "SdAttachmentStorage.h"
+#include "AttachmentFilename.h"
 #include "AttachmentPromotion.h"
 #include "AttachmentRetry.h"
 #include "MeshScores.h"
@@ -64,7 +65,8 @@ constexpr uint8_t OLED_HEIGHT = 64;
 constexpr int8_t OLED_RESET = -1;
 constexpr uint8_t OLED_ADDRESS = 0x3C;
 constexpr uint32_t OLED_PAGE_INTERVAL_MS = 5000;
-constexpr uint8_t OLED_PAGE_COUNT = 4;
+constexpr uint8_t OLED_PAGE_COUNT = 5;
+constexpr uint32_t SD_STATS_INTERVAL_MS = 60000;
 #if defined(ARDUINO_NANO_ESP32)
 CameraLed cameraLed;
 #endif
@@ -161,6 +163,8 @@ bool wasConnected = false;
 uint32_t lastDisplayUpdate = 0;
 uint32_t displayedBoardRevision = 0;
 uint8_t displayedPage = 0;
+bool sdStatsValid = false;
+uint32_t lastSdStatsRefresh = 0;
 bool displayAvailable = false;
 bool latestMessageAvailable = false;
 FfatMessageBoard::Message latestMessage{};
@@ -479,6 +483,37 @@ void drawBoardDisplay()
       display.setCursor(0, 28);
       // Four 21-character lines fit between y=28 and the bottom edge; longer text is truncated.
       printDisplayUtf8Ellipsis(latestMessage.text, 84);
+    }
+  }
+  else if (displayedPage == 3)
+  {
+    display.println("SD ATTACHMENTS");
+    if (!sdAttachmentStorage.mountedAtStartup())
+    {
+      drawDisplayLine(1, "State: ", "No card");
+      drawDisplayLine(3, "Insert card and", "");
+      drawDisplayLine(4, "restart to enable", "");
+    }
+    else if (!sdStatsValid)
+    {
+      drawDisplayLine(1, "State: ", "Ready");
+      drawDisplayLine(2, "Reading card...", "");
+    }
+    else
+    {
+      const SdAttachmentStorage::Stats& stats = sdAttachmentStorage.stats();
+      char value[22];
+      drawDisplayLine(1, "State: ", "Ready");
+      SdAttachmentStorage::formatBytes(value, sizeof(value), stats.freeBytes);
+      drawDisplayLine(2, "Free: ", value);
+      SdAttachmentStorage::formatBytes(value, sizeof(value), stats.cardBytes);
+      drawDisplayLine(3, "Card: ", value);
+      snprintf(value, sizeof(value), "%lu", static_cast<unsigned long>(stats.files));
+      drawDisplayLine(4, "Files: ", value);
+      SdAttachmentStorage::formatBytes(value, sizeof(value), stats.attachmentBytes);
+      drawDisplayLine(5, "Used: ", value);
+      snprintf(value, sizeof(value), "%lu", static_cast<unsigned long>(stats.staged));
+      drawDisplayLine(6, "Pending: ", value);
     }
   }
   else
@@ -3051,9 +3086,25 @@ void registerRoutes()
       emptyFile = file.size() == 0;
       file.close();
     }
-    AsyncWebServerResponse* response = emptyFile
-        ? request->beginResponse(200, contentType, "")
-        : request->beginResponse(SD, filename, contentType, !inlineImage);
+    AsyncWebServerResponse* response = nullptr;
+    if (emptyFile)
+      response = request->beginResponse(200, contentType, "");
+    else
+    {
+      // AsyncFileResponse always adds its own Content-Disposition, and browsers reject
+      // duplicates, so attachments are streamed from the open file instead.
+      auto file = std::make_shared<File>(SD.open(filename, FILE_READ));
+      if (*file)
+      {
+        const size_t size = file->size();
+        response = request->beginResponse(contentType, size,
+          [file](uint8_t* buffer, size_t maxLen, size_t index) -> size_t
+          {
+            if (!file->seek(index)) return 0;
+            return file->read(buffer, maxLen);
+          });
+      }
+    }
     if (response == nullptr)
     {
       request->send(500, "text/plain", "Could not open attachment");
@@ -3061,7 +3112,13 @@ void registerRoutes()
     }
     response->addHeader("X-Content-Type-Options", "nosniff");
     response->addHeader("Cache-Control", "private, max-age=86400");
-    if (!inlineImage) response->addHeader("Content-Disposition", "attachment");
+    char fallback[32];
+    snprintf(fallback, sizeof(fallback), "attachment-%.8s%s",
+             id.c_str(), preview ? "-preview.jpg" : "");
+    const String requested = request->hasParam("name") ? request->getParam("name")->value() : "";
+    const std::string disposition =
+        AttachmentFilename::disposition(requested.c_str(), fallback, inlineImage);
+    response->addHeader("Content-Disposition", disposition.c_str());
     const uint32_t ackTimeout = request->client()->getAckTimeout();
     if (ackTimeout != 0 && ackTimeout < ReolinkCamera::IMAGE_ACK_TIMEOUT_MS)
       request->client()->setAckTimeout(ReolinkCamera::IMAGE_ACK_TIMEOUT_MS);
@@ -3621,6 +3678,17 @@ void loop()
 
   if (displayAvailable)
   {
+    // Card statistics are cached: the SD driver is shared with the web server, so the OLED
+    // only reads them and a refresh is skipped while an upload or commit is running.
+    if (sdAttachmentStorage.mountedAtStartup() &&
+        (!sdStatsValid || now - lastSdStatsRefresh >= SD_STATS_INTERVAL_MS) &&
+        attachmentCommitMutex != nullptr && !sdAttachmentStorage.uploadActive() &&
+        xSemaphoreTake(attachmentCommitMutex, 0) == pdTRUE)
+    {
+      sdStatsValid = sdAttachmentStorage.refreshStats() || sdStatsValid;
+      lastSdStatsRefresh = now;
+      xSemaphoreGive(attachmentCommitMutex);
+    }
     // Refresh the cached latest post only when a write changes the board revision.
     const uint32_t currentRevision = currentBoardRevision();
     const bool boardChanged = currentRevision != displayedBoardRevision;

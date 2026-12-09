@@ -384,6 +384,9 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     .attachment-preview img { display: block; max-width: 100%; max-height: 150px; }
     .attachment-preview.expanded { max-width: 100%; }
     .attachment-preview.expanded img { max-height: none; }
+    .attachment-preview.loading { cursor: progress; }
+    .attachment-preview.loading img { opacity: 0.5; }
+    .attachment-unavailable { color: #8a8f98; font-style: italic; }
 
     .message-admin-actions {
       display: flex;
@@ -581,7 +584,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         <option value="red">Red · urgent</option>
       </select>
       <div id="editAttachmentControls" hidden>
-        <label for="editAttachmentFiles">Attachments (up to 4, 1 MiB each)</label>
+        <label for="editAttachmentFiles">Attachments (up to 4 files, max 5 MiB per file)</label>
         <input id="editAttachmentFiles" type="file" multiple>
         <div id="editAttachmentList" class="attachment-list"></div>
       </div>
@@ -649,7 +652,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         <p class="admin-note">Optional formatting: <code># heading</code>, <code>**bold**</code>, <code>*italic*</code>, <code>- list</code></p>
 
         <div id="attachmentControls" hidden>
-          <label for="attachmentFiles">Attachments (up to 4, 1 MiB each)</label>
+          <label for="attachmentFiles">Attachments (up to 4 files, max 5 MiB per file)</label>
           <input id="attachmentFiles" type="file" multiple>
           <div id="attachmentList" class="attachment-list"></div>
         </div>
@@ -793,7 +796,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     let editAttachments = [];
     let attachmentStorageAvailable = false;
     const expandedAttachments = new Set();
-    const MAX_ATTACHMENT_SIZE = 1024 * 1024;
+    const MAX_ATTACHMENT_SIZE = 5 * 1024 * 1024;
     const MAX_ATTACHMENTS = 4;
     let editDialogResolve = null;
     const POLL_INTERVAL_MS = 30000;
@@ -1000,8 +1003,14 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       return `${attachment.image ? '!' : ''}[${attachmentLabel(attachment.name)}](attachment:${attachment.id})`;
     }
 
-    function attachmentUrl(id, part = '') {
-      return `${API_BASE}/attachments/file?id=${id}${part ? `&${part}=1` : ''}`;
+    function attachmentUrl(id, part = '', name = '') {
+      return `${API_BASE}/attachments/file?id=${id}${part ? `&${part}=1` : ''}` +
+        (name ? `&name=${encodeURIComponent(name)}` : '');
+    }
+
+    function previewFilename(label) {
+      const base = label.replace(/\.[^.]+$/, '') || label;
+      return `${attachmentLabel(base)}-preview.jpg`;
     }
 
     function renderAttachmentSelection(attachments = selectedAttachments,
@@ -1104,7 +1113,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           }
         }
         if (data.size > MAX_ATTACHMENT_SIZE) {
-          throw new Error(`${file.name}: file must be at most 1 MiB.`);
+          throw new Error(`${file.name}: file must be at most 5 MiB.`);
         }
         attachments.push({
           id: attachmentId(), name, file: data, preview, image,
@@ -1277,10 +1286,15 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         const attachment = token.match(/^(!?)\[([^\]\n]*)\]\(attachment:([0-9a-f]{32})\)$/);
         if (attachment !== null) {
           const label = attachment[2] || 'Attachment';
+          const unavailablePlaceholder = () => {
+            const placeholder = document.createElement('span');
+            placeholder.className = 'attachment-unavailable';
+            placeholder.title = 'Not available on this board right now';
+            placeholder.textContent = `📎 ${label} (unavailable)`;
+            return placeholder;
+          };
           if (!attachmentStorageAvailable) {
-            const unavailable = document.createElement('span');
-            unavailable.textContent = `${label} (SD attachment unavailable)`;
-            parent.append(unavailable);
+            parent.append(unavailablePlaceholder());
           } else if (attachment[1]) {
             const key = `${imageState.messageId}:${imageState.index++}:${attachment[3]}`;
             const button = document.createElement('button');
@@ -1288,28 +1302,50 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             const image = document.createElement('img');
             image.loading = 'lazy';
             let expanded = expandedAttachments.has(key);
+            let request = 0;
             function updateImage() {
               button.className = expanded ? 'attachment-preview expanded' : 'attachment-preview';
               button.title = `${expanded ? 'Collapse' : 'Expand'} ${label}`;
               button.setAttribute('aria-expanded', String(expanded));
               image.alt = label;
-              image.src = attachmentUrl(attachment[3], expanded ? 'image' : 'preview');
+              image.src = attachmentUrl(attachment[3], expanded ? 'image' : 'preview',
+                                        expanded ? label : previewFilename(label));
             }
             image.addEventListener('error', () => {
-              image.alt = `${label} (${expanded ? 'image' : 'preview'} unavailable)`;
+              request++;
+              button.replaceWith(unavailablePlaceholder());
             });
             updateImage();
             button.append(image);
             button.addEventListener('click', () => {
+              const current = ++request;
               expanded = !expanded;
               if (expanded) expandedAttachments.add(key);
               else expandedAttachments.delete(key);
-              updateImage();
+              if (!expanded) {
+                button.classList.remove('loading');
+                updateImage();
+                return;
+              }
+              // Keep the preview visible, dimmed, until the original has fully arrived;
+              // switching sources earlier shows a half-loaded image on slow mesh links.
+              button.classList.add('loading');
+              button.setAttribute('aria-busy', 'true');
+              const full = new Image();
+              const finish = () => {
+                if (current !== request) return;
+                button.classList.remove('loading');
+                button.removeAttribute('aria-busy');
+                updateImage();
+              };
+              full.addEventListener('load', finish);
+              full.addEventListener('error', finish);
+              full.src = attachmentUrl(attachment[3], 'image', label);
             });
             parent.append(button);
           } else {
             const link = document.createElement('a');
-            link.href = attachmentUrl(attachment[3]);
+            link.href = attachmentUrl(attachment[3], '', label);
             link.download = label;
             link.textContent = label;
             parent.append(link);

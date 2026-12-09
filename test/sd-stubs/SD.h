@@ -50,7 +50,11 @@ struct FakeSD
   std::string failRenameContaining;
   std::string failRemoveContaining;
   std::map<std::string, std::vector<uint8_t>> files;
+  uint64_t total = 32ULL * 1000 * 1000 * 1000;
+  uint64_t used = 0;
 
+  uint64_t totalBytes() const { return total; }
+  uint64_t usedBytes() const { return used; }
   bool begin(int pin, SPIClass&, uint32_t speed, const char* path,
              uint8_t, bool format)
   {

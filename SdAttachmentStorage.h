@@ -13,7 +13,7 @@
 class SdAttachmentStorage
 {
 public:
-  static constexpr size_t MAX_FILE_SIZE = 1024 * 1024;
+  static constexpr size_t MAX_FILE_SIZE = 5 * 1024 * 1024;
   static constexpr size_t MAX_PREVIEW_SIZE = 32 * 1024;
   static constexpr size_t MAX_STAGED_PARTS = 64;
 
@@ -47,6 +47,76 @@ public:
   }
 
   bool mountedAtStartup() const { return mountedAtStartup_; }
+  bool uploadActive() const { return uploadActive_.load(); }
+
+  struct Stats
+  {
+    uint64_t cardBytes = 0;
+    uint64_t freeBytes = 0;
+    uint64_t attachmentBytes = 0;
+    uint32_t files = 0;
+    uint32_t staged = 0;
+  };
+
+  // Not thread-safe against other SD users; the caller serialises it. The first call can take
+  // seconds on a large card because FatFs scans the allocation table once.
+  bool refreshStats()
+  {
+    if (!mountedAtStartup_) return false;
+    Stats next;
+    next.cardBytes = SD.totalBytes();
+    const uint64_t used = SD.usedBytes();
+    next.freeBytes = used <= next.cardBytes ? next.cardBytes - used : 0;
+    File dir = SD.open("/board-attachments/files", FILE_READ);
+    if (!dir || !dir.isDirectory()) return false;
+    File entry;
+    unsigned visited = 0;
+    while ((entry = dir.openNextFile()))
+    {
+      if ((++visited & 31U) == 0) delay(1);
+      const char* name = entry.name();
+      const char* basename = name == nullptr ? nullptr : std::strrchr(name, '/');
+      if (basename != nullptr) ++basename;
+      else basename = name;
+      if (basename != nullptr && !entry.isDirectory())
+      {
+        const size_t length = std::strlen(basename);
+        const auto endsWith = [&](const char* suffix)
+        {
+          const size_t suffixLength = std::strlen(suffix);
+          return length > suffixLength && std::strcmp(basename + length - suffixLength, suffix) == 0;
+        };
+        if (endsWith(".data.file"))
+        {
+          ++next.files;
+          next.attachmentBytes += entry.size();
+        }
+        else if (endsWith(".preview.file"))
+        {
+          next.attachmentBytes += entry.size();
+        }
+      }
+      entry.close();
+    }
+    dir.close();
+    const size_t staged = stagedCount_.load();
+    next.staged = staged >= MAX_STAGED_PARTS ? MAX_STAGED_PARTS : static_cast<uint32_t>(staged);
+    stats_ = next;
+    return true;
+  }
+
+  const Stats& stats() const { return stats_; }
+
+  // Compact decimal size (matching card labels) that fits an OLED value column.
+  static void formatBytes(char* output, size_t length, uint64_t bytes)
+  {
+    if (bytes < 1000ULL) std::snprintf(output, length, "%u B", static_cast<unsigned>(bytes));
+    else if (bytes < 1000000ULL)
+      std::snprintf(output, length, "%.1f KB", static_cast<double>(bytes) / 1e3);
+    else if (bytes < 1000000000ULL)
+      std::snprintf(output, length, "%.1f MB", static_cast<double>(bytes) / 1e6);
+    else std::snprintf(output, length, "%.1f GB", static_cast<double>(bytes) / 1e9);
+  }
 
   Result beginUpload(const char* id, bool preview, size_t total)
   {
@@ -266,6 +336,7 @@ public:
 
 private:
   bool mountedAtStartup_ = false;
+  Stats stats_;
   std::atomic<bool> uploadActive_{false};
   std::atomic<size_t> stagedCount_{0};
   File uploadFile_;

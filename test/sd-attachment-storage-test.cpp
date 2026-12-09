@@ -9,6 +9,7 @@ FakeSD SD;
 
 #include "../SdAttachmentStorage.h"
 #include "../AttachmentPromotion.h"
+#include "../AttachmentFilename.h"
 
 int main()
 {
@@ -151,5 +152,43 @@ int main()
   assert(quota.cleanup(nullptr, 0, true));
   assert(quota.beginUpload(extra, false, 1) == Result::Ok);
   quota.abortUpload();
+  SD.files.clear();
+  SdAttachmentStorage stats;
+  assert(!stats.refreshStats());
+  assert(stats.begin());
+  SD.used = 1000ULL * 1000 * 1000;
+  SD.files["/board-attachments/files/" + std::string(id) + ".data.file"] = {1, 2, 3};
+  SD.files["/board-attachments/files/" + std::string(id) + ".preview.file"] = {1, 2};
+  SD.files["/board-attachments/files/" + std::string(other) + ".data.file"] = {};
+  SD.files["/board-attachments/files/user-file.txt"] = {1};
+  assert(stats.beginUpload(extra, false, 1) == Result::Ok);
+  assert(stats.uploadActive());
+  stats.abortUpload();
+  assert(stats.refreshStats());
+  assert(stats.stats().files == 2 && stats.stats().attachmentBytes == 5);
+  assert(stats.stats().cardBytes == SD.total && stats.stats().freeBytes == SD.total - SD.used);
+  assert(stats.stats().staged == 0);
+  SD.used = SD.total + 1;
+  assert(stats.refreshStats() && stats.stats().freeBytes == 0);
+  char text[16];
+  SdAttachmentStorage::formatBytes(text, sizeof(text), 999);
+  assert(std::strcmp(text, "999 B") == 0);
+  SdAttachmentStorage::formatBytes(text, sizeof(text), 1500000);
+  assert(std::strcmp(text, "1.5 MB") == 0);
+  SdAttachmentStorage::formatBytes(text, sizeof(text), 31900000000ULL);
+  assert(std::strcmp(text, "31.9 GB") == 0);
+  assert(AttachmentFilename::disposition("test.txt", "fallback", false) ==
+         "attachment; filename=\"test.txt\"; filename*=UTF-8''test.txt");
+  assert(AttachmentFilename::disposition("M\xc3\xbcnchen & See.png", "fallback", true) ==
+         "inline; filename=\"M__nchen _ See.png\"; "
+         "filename*=UTF-8''M%C3%BCnchen%20%26%20See.png");
+  assert(AttachmentFilename::disposition("a/\\\"\r\nb.txt", "fallback", false) ==
+         "attachment; filename=\"a_____b.txt\"; filename*=UTF-8''a_____b.txt");
+  assert(AttachmentFilename::disposition("", "attachment-01234567", true) ==
+         "inline; filename=\"attachment-01234567\"; filename*=UTF-8''attachment-01234567");
+  const std::string longName(319, 'a');
+  const std::string bounded = AttachmentFilename::disposition((longName + "\xc3\xbc").c_str(),
+                                                               "fallback", true);
+  assert(bounded.find("%C3") == std::string::npos);
   std::puts("SD attachment storage tests passed.");
 }
