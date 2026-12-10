@@ -391,6 +391,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     .attachment-loading-status:not(:empty) { margin-top: 3px; }
     .attachment-caption { margin-top: 3px; color: var(--muted); font-size: 0.85em; }
     .attachment-unavailable { color: #8a8f98; font-style: italic; }
+    .attachment-download-cancel { margin-left: 8px; padding: 3px 8px; font-size: 0.8em; }
 
     .message-admin-actions {
       display: flex;
@@ -1309,30 +1310,61 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     }
 
     function showDownloadState(link, state) {
-      const text = state.links.get(link);
+      const { text, cancel } = state.links.get(link);
       link.textContent = text + state.suffix;
+      cancel.hidden = !state.active;
+      cancel.disabled = state.controller.signal.aborted;
       if (state.active) link.setAttribute('aria-busy', 'true');
       else link.removeAttribute('aria-busy');
     }
 
-    async function downloadAttachment(link, label) {
+    async function downloadAttachment(link, label, cancel) {
       const url = link.href;
       if (attachmentDownloads.has(url)) return;
-      const state = { active: true, suffix: '', links: new Map([[link, link.textContent]]) };
+      const controller = new AbortController();
+      const state = { active: true, suffix: '', controller,
+        links: new Map([[link, { text: link.textContent, cancel }]]) };
       attachmentDownloads.set(url, state);
       const update = suffix => {
         state.suffix = suffix;
         for (const element of state.links.keys()) showDownloadState(element, state);
       };
-      update('');
+      update(' (starting download...)');
       let delay = 500;
       try {
         for (;;) {
           let blob;
           try {
-            const response = await fetch(url);
+            const response = await fetch(url, { signal: controller.signal });
+            if (controller.signal.aborted) return;
             if (response.ok) {
-              blob = await response.blob();
+              update(' (downloading...)');
+              if (!response.body || typeof response.body.getReader !== 'function') {
+                blob = await response.blob();
+              } else {
+                const encoding = response.headers.get('Content-Encoding');
+                const total = encoding && encoding.toLowerCase() !== 'identity'
+                  ? 0 : Number(response.headers.get('Content-Length'));
+                const reader = response.body.getReader();
+                const chunks = [];
+                let received = 0;
+                let displayed = '';
+                for (;;) {
+                  const { done, value } = await reader.read();
+                  if (controller.signal.aborted) return;
+                  if (done) break;
+                  chunks.push(value);
+                  received += value.byteLength;
+                  const progress = total > 0
+                    ? `${Math.min(100, Math.floor(received / total * 100))} %`
+                    : `${formatAttachmentSize(received)} downloaded`;
+                  if (progress !== displayed) {
+                    displayed = progress;
+                    update(` (${progress})`);
+                  }
+                }
+                blob = new Blob(chunks, { type: response.headers.get('Content-Type') || '' });
+              }
             } else if (response.status < 500) {
               console.error(`Attachment download failed: HTTP ${response.status}`);
               update(` (download failed: ${response.status})`);
@@ -1348,9 +1380,12 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             if (!response.ok && response.status !== 503)
               console.error(`Attachment download failed: HTTP ${response.status}; retrying`);
           } catch (error) {
+            if (controller.signal.aborted) return;
             console.error('Attachment download interrupted:', error);
           }
+          if (controller.signal.aborted) return;
           if (blob) {
+            update('');
             const objectUrl = URL.createObjectURL(blob);
             const download = document.createElement('a');
             download.href = objectUrl;
@@ -1362,12 +1397,23 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             return;
           }
           update(' (waiting to download...)');
-          await new Promise(resolve => window.setTimeout(resolve, delay + Math.random() * delay * 0.25));
+          await new Promise(resolve => {
+            const onAbort = () => {
+              window.clearTimeout(timer);
+              resolve();
+            };
+            const timer = window.setTimeout(() => {
+              controller.signal.removeEventListener('abort', onAbort);
+              resolve();
+            }, delay + Math.random() * delay * 0.25);
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+          });
+          if (controller.signal.aborted) return;
           delay = Math.min(delay * 2, 10000);
         }
       } finally {
         state.active = false;
-        if (state.suffix === ' (waiting to download...)') state.suffix = '';
+        if (controller.signal.aborted || state.suffix === ' (waiting to download...)') state.suffix = '';
         for (const element of state.links.keys()) showDownloadState(element, state);
         attachmentDownloads.delete(url);
       }
@@ -1631,16 +1677,26 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             link.download = label;
             const size = formatAttachmentSize(sizeInfo?.size);
             link.textContent = size === null ? label : `${label} (${size})`;
+            const cancel = document.createElement('button');
+            cancel.type = 'button';
+            cancel.className = 'attachment-download-cancel';
+            cancel.textContent = 'Cancel';
+            cancel.setAttribute('aria-label', `Cancel download of ${label}`);
+            cancel.hidden = true;
+            cancel.addEventListener('click', () => {
+              const state = attachmentDownloads.get(link.href);
+              if (state) state.controller.abort();
+            });
             const downloadState = attachmentDownloads.get(link.href);
             if (downloadState) {
-              downloadState.links.set(link, link.textContent);
+              downloadState.links.set(link, { text: link.textContent, cancel });
               showDownloadState(link, downloadState);
             }
             link.addEventListener('click', event => {
               event.preventDefault();
-              void downloadAttachment(link, label);
+              void downloadAttachment(link, label, cancel);
             });
-            parent.append(link);
+            parent.append(link, cancel);
           }
         } else if (token.startsWith('**') && token.endsWith('**')) {
           const element = document.createElement('strong');
