@@ -8,6 +8,7 @@ SPIClass SPI;
 FakeSD SD;
 
 #include "../SdAttachmentStorage.h"
+#include "../SdAttachmentResponse.h"
 #include "../AttachmentPromotion.h"
 #include "../AttachmentFilename.h"
 
@@ -49,6 +50,43 @@ int main()
   assert(storage.stagedSize(id, false, stagedSize) && stagedSize == 3);
   assert(storage.beginUpload(id, false, 3) == Result::Exists);
   assert(storage.promote(id, false) && storage.committed(id, false));
+  const char* dataPath = "/board-attachments/files/0123456789abcdef0123456789abcdef.data.file";
+  uint8_t block[2]{};
+  size_t blockSize = 0;
+  assert(SdAttachmentStorage::readBlock(dataPath, block, sizeof(block), 0, blockSize));
+  assert(blockSize == 2 && block[0] == 1 && block[1] == 2);
+  assert(SdAttachmentStorage::readBlock(dataPath, block, sizeof(block), 2, blockSize));
+  assert(blockSize == 1 && block[0] == 3);
+  assert(!SdAttachmentStorage::readBlock(dataPath, block, sizeof(block), 4, blockSize));
+  SD.failOpen = true;
+  assert(!SdAttachmentStorage::readBlock(dataPath, block, sizeof(block), 0, blockSize));
+  assert(blockSize == 0);
+  SD.failOpen = false;
+  assert(!SdAttachmentStorage::readBlock("/board-attachments/files/missing", block,
+                                         sizeof(block), 0, blockSize));
+  FakeMutex mutex;
+  SdAttachmentResponse response("application/octet-stream", 3, dataPath, &mutex);
+  assert(response._sourceValid());
+  assert(response._fillBuffer(block, sizeof(block)) == 2);
+  assert(!mutex.held && block[0] == 1 && block[1] == 2);
+  assert(response._fillBuffer(block, sizeof(block)) == 1 && block[0] == 3);
+  SdAttachmentResponse busyResponse("application/octet-stream", 3, dataPath, &mutex);
+  mutex.available = false;
+  assert(busyResponse._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);
+  assert(!busyResponse._sourceValid() && !mutex.held);
+  mutex.available = true;
+  SdAttachmentResponse busyLater("application/octet-stream", 3, dataPath, &mutex);
+  assert(busyLater._fillBuffer(block, 1) == 1);
+  mutex.available = false;
+  assert(busyLater._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);
+  assert(!busyLater._sourceValid() && !mutex.held);
+  mutex.available = true;
+  SdAttachmentResponse interrupted("application/octet-stream", 3, dataPath, &mutex);
+  assert(interrupted._fillBuffer(block, 1) == 1);
+  SD.failOpen = true;
+  assert(interrupted._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);
+  assert(!interrupted._sourceValid() && !mutex.held);
+  SD.failOpen = false;
   assert(storage.rollback(id, false) && storage.staged(id, false));
 
   constexpr char largeId[] = "2123456789abcdef0123456789abcdef";

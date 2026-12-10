@@ -20,6 +20,7 @@
 #include "CameraSetupPage.h"
 #include "FfatMessageBoard.h"
 #include "SdAttachmentStorage.h"
+#include "SdAttachmentResponse.h"
 #include "AttachmentFilename.h"
 #include "AttachmentPromotion.h"
 #include "AttachmentRetry.h"
@@ -3181,83 +3182,76 @@ void registerRoutes()
       request->send(503, "text/plain", "SD storage busy");
       return;
     }
-    const std::shared_ptr<AttachmentMutexLease> sdLease =
-        std::make_shared<AttachmentMutexLease>(attachmentCommitMutex);
-    if (!sdAttachmentStorage.committed(id.c_str(), preview))
-    {
-      request->send(404, "text/plain", "Attachment unavailable");
-      return;
-    }
     const char* contentType = "application/octet-stream";
-    bool emptyFile = false;
-    if (inlineImage)
     {
-      File file = SD.open(filename, FILE_READ);
-      uint8_t header[12]{};
-      const size_t count = file ? file.read(header, sizeof(header)) : 0;
-      if (file) file.close();
-      if (count >= 3 && header[0] == 0xff && header[1] == 0xd8 && header[2] == 0xff)
-        contentType = "image/jpeg";
-      else if (!preview && count >= 8 &&
-               memcmp(header, "\x89PNG\r\n\x1a\n", 8) == 0)
-        contentType = "image/png";
-      else if (!preview && count >= 12 &&
-               memcmp(header, "RIFF", 4) == 0 && memcmp(header + 8, "WEBP", 4) == 0)
-        contentType = "image/webp";
-      else
+      AttachmentMutexLease sdLease(attachmentCommitMutex);
+      if (!sdAttachmentStorage.committed(id.c_str(), preview))
       {
-        request->send(415, "text/plain", "Unsupported image");
+        request->send(404, "text/plain", "Attachment unavailable");
         return;
       }
-    }
-    else
-    {
       File file = SD.open(filename, FILE_READ);
       if (!file)
       {
         request->send(500, "text/plain", "Could not open attachment");
         return;
       }
-      emptyFile = file.size() == 0;
-      file.close();
-    }
-    AsyncWebServerResponse* response = nullptr;
-    if (emptyFile)
-      response = request->beginResponse(200, contentType, "");
-    else
-    {
-      // AsyncFileResponse always adds its own Content-Disposition, and browsers reject
-      // duplicates, so attachments are streamed from the open file instead.
-      auto file = std::make_shared<File>(SD.open(filename, FILE_READ));
-      if (*file)
+      const size_t size = file.size();
+      if (inlineImage)
       {
-        const size_t size = file->size();
-        response = request->beginResponse(contentType, size,
-          [file, sdLease](uint8_t* buffer, size_t maxLen, size_t index) -> size_t
-          {
-            if (!file->seek(index)) return 0;
-            return file->read(buffer, maxLen);
-          });
+        uint8_t header[12]{};
+        const size_t count = file.read(header, sizeof(header));
+        if (count < (size < sizeof(header) ? size : sizeof(header)))
+        {
+          file.close();
+          Serial.println("Could not read SD attachment header");
+          request->send(500, "text/plain", "Could not read attachment");
+          return;
+        }
+        if (count >= 3 && header[0] == 0xff && header[1] == 0xd8 && header[2] == 0xff)
+          contentType = "image/jpeg";
+        else if (!preview && count >= 8 &&
+                 memcmp(header, "\x89PNG\r\n\x1a\n", 8) == 0)
+          contentType = "image/png";
+        else if (!preview && count >= 12 &&
+                 memcmp(header, "RIFF", 4) == 0 && memcmp(header + 8, "WEBP", 4) == 0)
+          contentType = "image/webp";
+        else
+        {
+          file.close();
+          request->send(415, "text/plain", "Unsupported image");
+          return;
+        }
       }
+      file.close();
+      AsyncWebServerResponse* response = nullptr;
+      if (size == 0)
+        response = request->beginResponse(200, contentType, "");
+      else
+        response = new (std::nothrow) SdAttachmentResponse(
+            contentType, size, filename, attachmentCommitMutex);
+      if (response == nullptr)
+      {
+        request->send(500, "text/plain", "Could not open attachment");
+        return;
+      }
+      response->addHeader("X-Content-Type-Options", "nosniff");
+      response->addHeader("Cache-Control", "private, max-age=86400");
+      char fallback[32];
+      snprintf(fallback, sizeof(fallback), "attachment-%.8s%s",
+               id.c_str(), preview ? "-preview.jpg" : "");
+      const String requested = request->hasParam("name") ? request->getParam("name")->value() : "";
+      const std::string disposition =
+          AttachmentFilename::disposition(requested.c_str(), fallback, inlineImage);
+      response->addHeader("Content-Disposition", disposition.c_str());
+      const uint32_t ackTimeout = request->client()->getAckTimeout();
+      if (ackTimeout != 0 && ackTimeout < ReolinkCamera::IMAGE_ACK_TIMEOUT_MS)
+        request->client()->setAckTimeout(ReolinkCamera::IMAGE_ACK_TIMEOUT_MS);
+      // Release before send, which may immediately invoke the response callback.
+      xSemaphoreGive(attachmentCommitMutex);
+      sdLease.mutex = nullptr;
+      request->send(response);
     }
-    if (response == nullptr)
-    {
-      request->send(500, "text/plain", "Could not open attachment");
-      return;
-    }
-    response->addHeader("X-Content-Type-Options", "nosniff");
-    response->addHeader("Cache-Control", "private, max-age=86400");
-    char fallback[32];
-    snprintf(fallback, sizeof(fallback), "attachment-%.8s%s",
-             id.c_str(), preview ? "-preview.jpg" : "");
-    const String requested = request->hasParam("name") ? request->getParam("name")->value() : "";
-    const std::string disposition =
-        AttachmentFilename::disposition(requested.c_str(), fallback, inlineImage);
-    response->addHeader("Content-Disposition", disposition.c_str());
-    const uint32_t ackTimeout = request->client()->getAckTimeout();
-    if (ackTimeout != 0 && ackTimeout < ReolinkCamera::IMAGE_ACK_TIMEOUT_MS)
-      request->client()->setAckTimeout(ReolinkCamera::IMAGE_ACK_TIMEOUT_MS);
-    request->send(response);
   });
 
   server.on("/msg-board/api/time", HTTP_POST, [](AsyncWebServerRequest* request)

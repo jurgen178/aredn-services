@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SPI.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -21,6 +22,7 @@ struct File
   std::string filename;
   std::vector<std::string> entries;
   size_t next = 0;
+  size_t position = 0;
   explicit operator bool() const { return data != nullptr || directory; }
   size_t write(const uint8_t* source, size_t length)
   {
@@ -30,6 +32,20 @@ struct File
   }
   void flush() {}
   size_t size() const { return data ? data->size() : 0; }
+  bool seek(size_t offset)
+  {
+    if (!data || offset > data->size()) return false;
+    position = offset;
+    return true;
+  }
+  size_t read(uint8_t* output, size_t length)
+  {
+    if (!data) return 0;
+    const size_t count = std::min(length, data->size() - position);
+    std::memcpy(output, data->data() + position, count);
+    position += count;
+    return count;
+  }
   void close() { data = nullptr; directory = false; }
   bool isDirectory() const { return directory; }
   const char* name() const { return filename.c_str(); }

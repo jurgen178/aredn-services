@@ -796,8 +796,12 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     let selectedPriority = 'all';
     let selectedAttachments = [];
     let editAttachments = [];
-    let attachmentStorageAvailable = false;
+    let attachmentStorageAvailable = null;
+    let attachmentStatusRetryTimer = 0;
+    let attachmentRenderGeneration = 0;
+    const attachmentDownloads = new Map();
     const expandedAttachments = new Set();
+    const invalidAttachmentImages = new Set();
     const MAX_ATTACHMENT_SIZE = 6000000;
     const MAX_ATTACHMENTS = 4;
     let editDialogResolve = null;
@@ -1198,14 +1202,148 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         const response = await fetch(`${API_BASE}/attachments/status`, { cache: 'no-store' });
         if (!response.ok) throw new Error('SD status unavailable');
         const status = await response.json();
-        attachmentStorageAvailable = status.available === true;
+        if (typeof status.available !== 'boolean') throw new Error('Invalid SD status');
+        attachmentStorageAvailable = status.available;
       } catch (error) {
         console.error('Could not check attachment storage:', error);
-        attachmentStorageAvailable = false;
+        if (!attachmentStatusRetryTimer) {
+          attachmentStatusRetryTimer = window.setTimeout(() => {
+            attachmentStatusRetryTimer = 0;
+            void refreshAttachmentAvailability();
+          }, 2000 + Math.random() * 1000);
+        }
       }
-      attachmentControls.hidden = !attachmentStorageAvailable;
-      editAttachmentControls.hidden = !attachmentStorageAvailable;
+      attachmentControls.hidden = attachmentStorageAvailable !== true;
+      editAttachmentControls.hidden = attachmentStorageAvailable !== true;
       renderMessages(loadedMessages);
+    }
+
+    function attachmentImageRetry(image, isCurrent, onUnavailable, onWaiting) {
+      let delay = 500;
+      return async () => {
+        if (!isCurrent()) return;
+        const source = image.src;
+        const stillCurrent = () => isCurrent() && image.src === source;
+        console.error('Attachment image failed to load; checking storage:', source);
+        onWaiting();
+        try {
+          // An img error does not expose the HTTP status; probe only after a failure.
+          const response = await fetch(source, { cache: 'no-store' });
+          if (!stillCurrent()) {
+            if (response.body) await response.body.cancel();
+            return;
+          }
+          if (response.status === 404 || response.status === 415) {
+            if (response.body) await response.body.cancel();
+            if (stillCurrent()) onUnavailable();
+            return;
+          }
+          if (response.status === 503 && (await response.text()) === 'SD storage unavailable') {
+            if (stillCurrent()) onUnavailable();
+            return;
+          }
+          if (response.ok) {
+            const blob = await response.blob();
+            if (!stillCurrent()) return;
+            try {
+              if (typeof createImageBitmap === 'function') {
+                const bitmap = await createImageBitmap(blob);
+                bitmap.close();
+              } else {
+                const objectUrl = URL.createObjectURL(blob);
+                try {
+                  const probe = new Image();
+                  await new Promise((resolve, reject) => {
+                    probe.addEventListener('load', resolve);
+                    probe.addEventListener('error', () => reject(new Error('Invalid image')));
+                    probe.src = objectUrl;
+                  });
+                } finally {
+                  URL.revokeObjectURL(objectUrl);
+                }
+              }
+            } catch (error) {
+              console.error('Attachment image cannot be decoded:', error);
+              if (stillCurrent()) onUnavailable('invalid');
+              return;
+            }
+          }
+          if (response.body && !response.bodyUsed) await response.body.cancel();
+        } catch (error) {
+          console.error('Could not check attachment image:', error);
+        }
+        if (!stillCurrent()) return;
+        const retryDelay = delay + Math.random() * delay * 0.25;
+        delay = Math.min(delay * 2, 10000);
+        window.setTimeout(() => {
+          if (stillCurrent()) image.src = source;
+        }, retryDelay);
+      };
+    }
+
+    function showDownloadState(link, state) {
+      const text = state.links.get(link);
+      link.textContent = text + state.suffix;
+      if (state.active) link.setAttribute('aria-busy', 'true');
+      else link.removeAttribute('aria-busy');
+    }
+
+    async function downloadAttachment(link, label) {
+      const url = link.href;
+      if (attachmentDownloads.has(url)) return;
+      const state = { active: true, suffix: '', links: new Map([[link, link.textContent]]) };
+      attachmentDownloads.set(url, state);
+      const update = suffix => {
+        state.suffix = suffix;
+        for (const element of state.links.keys()) showDownloadState(element, state);
+      };
+      update('');
+      let delay = 500;
+      try {
+        for (;;) {
+          let blob;
+          try {
+            const response = await fetch(url);
+            if (response.ok) {
+              blob = await response.blob();
+            } else if (response.status < 500) {
+              console.error(`Attachment download failed: HTTP ${response.status}`);
+              update(` (download failed: ${response.status})`);
+              return;
+            } else if (response.status === 503 &&
+                       (await response.text()) === 'SD storage unavailable') {
+              console.error('Attachment storage is unavailable');
+              update(' (storage unavailable)');
+              return;
+            } else if (response.body && !response.bodyUsed) {
+              await response.body.cancel();
+            }
+            if (!response.ok && response.status !== 503)
+              console.error(`Attachment download failed: HTTP ${response.status}; retrying`);
+          } catch (error) {
+            console.error('Attachment download interrupted:', error);
+          }
+          if (blob) {
+            const objectUrl = URL.createObjectURL(blob);
+            const download = document.createElement('a');
+            download.href = objectUrl;
+            download.download = label;
+            document.body.append(download);
+            download.click();
+            download.remove();
+            window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+            return;
+          }
+          update(' (waiting to download...)');
+          await new Promise(resolve => window.setTimeout(resolve, delay + Math.random() * delay * 0.25));
+          delay = Math.min(delay * 2, 10000);
+        }
+      } finally {
+        state.active = false;
+        if (state.suffix === ' (waiting to download...)') state.suffix = '';
+        for (const element of state.links.keys()) showDownloadState(element, state);
+        attachmentDownloads.delete(url);
+      }
     }
 
     function setAdminState(authenticated, statusText = '') {
@@ -1297,6 +1435,9 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         if (attachment !== null) {
           const label = attachment[2] || 'Attachment';
           const sizeInfo = imageState.attachmentSizes.get(attachment[3]);
+          const key = attachment[1]
+            ? `${imageState.messageId}:${imageState.index++}:${attachment[3]}` : '';
+          const imagePart = expandedAttachments.has(key) ? 'image' : 'preview';
           const unavailablePlaceholder = () => {
             const placeholder = document.createElement('span');
             placeholder.className = 'attachment-unavailable';
@@ -1304,10 +1445,16 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             placeholder.textContent = `📎 ${label} (unavailable)`;
             return placeholder;
           };
-          if (!attachmentStorageAvailable) {
+          if (attachmentStorageAvailable === null) {
+            const placeholder = document.createElement('span');
+            placeholder.className = 'attachment-unavailable';
+            placeholder.textContent = `📎 ${label} (checking storage)`;
+            parent.append(placeholder);
+          } else if (!attachmentStorageAvailable) {
+            parent.append(unavailablePlaceholder());
+          } else if (attachment[1] && invalidAttachmentImages.has(`${attachment[3]}:${imagePart}`)) {
             parent.append(unavailablePlaceholder());
           } else if (attachment[1]) {
-            const key = `${imageState.messageId}:${imageState.index++}:${attachment[3]}`;
             const container = document.createElement('span');
             container.className = 'attachment-image';
             const button = document.createElement('button');
@@ -1316,6 +1463,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             image.loading = 'lazy';
             let expanded = expandedAttachments.has(key);
             let request = 0;
+            const generation = attachmentRenderGeneration;
             function updateImage() {
               button.className = expanded ? 'attachment-preview expanded' : 'attachment-preview';
               button.title = `${expanded ? 'Collapse' : 'Expand'} ${label}`;
@@ -1324,15 +1472,28 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
               image.src = attachmentUrl(attachment[3], expanded ? 'image' : 'preview',
                                         expanded ? label : previewFilename(label));
             }
-            image.addEventListener('error', () => {
-              request++;
-              container.replaceWith(unavailablePlaceholder());
-            });
+            image.addEventListener('error', attachmentImageRetry(
+              image, () => generation === attachmentRenderGeneration,
+              reason => {
+                if (reason === 'invalid') {
+                  const part = image.src.includes('preview=1') ? 'preview' : 'image';
+                  invalidAttachmentImages.add(`${attachment[3]}:${part}`);
+                }
+                request++;
+                container.replaceWith(unavailablePlaceholder());
+              },
+              () => { image.alt = `Could not load ${label}; retrying...`; }));
+            image.addEventListener('load', () => { image.alt = label; });
             updateImage();
             button.append(image);
             button.addEventListener('click', () => {
               const current = ++request;
               expanded = !expanded;
+              if (expanded && invalidAttachmentImages.has(`${attachment[3]}:image`)) {
+                expanded = false;
+                button.title = `Original ${label} unavailable`;
+                return;
+              }
               if (expanded) expandedAttachments.add(key);
               else expandedAttachments.delete(key);
               if (!expanded) {
@@ -1346,13 +1507,23 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
               button.setAttribute('aria-busy', 'true');
               const full = new Image();
               const finish = () => {
-                if (current !== request) return;
+                if (current !== request || generation !== attachmentRenderGeneration) return;
                 button.classList.remove('loading');
                 button.removeAttribute('aria-busy');
                 updateImage();
               };
               full.addEventListener('load', finish);
-              full.addEventListener('error', finish);
+              full.addEventListener('error', attachmentImageRetry(
+                full, () => current === request && generation === attachmentRenderGeneration,
+                reason => {
+                  if (reason === 'invalid') invalidAttachmentImages.add(`${attachment[3]}:image`);
+                  expanded = false;
+                  expandedAttachments.delete(key);
+                  button.classList.remove('loading');
+                  button.removeAttribute('aria-busy');
+                  button.title = `Original ${label} unavailable`;
+                },
+                () => { button.title = `Waiting to load ${label}`; }));
               full.src = attachmentUrl(attachment[3], 'image', label);
             });
             container.append(button);
@@ -1376,6 +1547,15 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             link.download = label;
             const size = formatAttachmentSize(sizeInfo?.size);
             link.textContent = size === null ? label : `${label} (${size})`;
+            const downloadState = attachmentDownloads.get(link.href);
+            if (downloadState) {
+              downloadState.links.set(link, link.textContent);
+              showDownloadState(link, downloadState);
+            }
+            link.addEventListener('click', event => {
+              event.preventDefault();
+              void downloadAttachment(link, label);
+            });
             parent.append(link);
           }
         } else if (token.startsWith('**') && token.endsWith('**')) {
@@ -1459,6 +1639,8 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     }
 
     function renderMessages(messages) {
+      attachmentRenderGeneration++;
+      for (const state of attachmentDownloads.values()) state.links.clear();
       messageList.replaceChildren();
       emptyState.hidden = messages.length !== 0;
 
@@ -1805,6 +1987,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         }
         const revisionChanged = boardRevision !== null &&
           (data.r !== boardRevision || data.b !== boardBootId);
+        if (revisionChanged) invalidAttachmentImages.clear();
         if (revisionChanged && data.f && mode !== 'full' && mode !== 'search') {
           refreshInProgress = false;
           updateLoadMoreState();

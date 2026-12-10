@@ -266,6 +266,19 @@ public:
     return true;
   }
 
+  // The caller holds the SD mutex for this complete open/read/close operation.
+  static bool readBlock(const char* filename, uint8_t* buffer, size_t length,
+                        size_t offset, size_t& bytesRead)
+  {
+    bytesRead = 0;
+    File file = SD.open(filename, FILE_READ);
+    if (!file) return false;
+    const bool positioned = file.seek(offset);
+    bytesRead = positioned ? file.read(buffer, length) : 0;
+    file.close();
+    return positioned && bytesRead != 0;
+  }
+
   bool promote(const char* id, bool preview)
   {
     if (!staged(id, preview) || committed(id, preview)) return false;
