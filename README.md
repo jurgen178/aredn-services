@@ -112,7 +112,7 @@ The list is stored in ESP32 Preferences/NVS and survives normal reboots and FFat
 
 ### Message Board
 
-The board supports message submission, priority filtering, search, and administrative editing and import/export. Messages persist in FFat across restarts.
+The board supports message submission, priority filtering, search, and administrative editing and import/export. The export button appears in the administrator controls after sign-in; the messages themselves remain publicly readable through the paginated API. Messages persist in FFat across restarts.
 
 An optional SPI SD card stores attachments separately from the messages. On the Nano ESP32, connect CS to D10, MOSI to D11, MISO to D12, and SCK to D13. Use a module and power supply compatible with 3.3 V signals and a FAT32-formatted card. For a module that supports both 3.3 V and 5 V operation, such as an Adafruit SD module, use the Nano ESP32's 3V3 supply directly, not 5 V. Check the module's documentation for the correct 3.3 V power pin and supply requirements. The firmware does not format the card. Insert it before starting the device; shut down before removing or replacing it. Card status is determined at startup, not continuously.
 

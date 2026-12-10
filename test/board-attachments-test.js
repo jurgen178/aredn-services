@@ -4,6 +4,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'BoardPage.h'), 'utf8');
+const adminControls = source.match(/<div id="adminControls"[^>]*hidden[^>]*>([\s\S]*?)<\/div>/);
+assert.ok(adminControls && /id="exportButton"/.test(adminControls[1]),
+  'the export button is inside the initially hidden admin controls');
 const fullScript = source.match(/<script>([\s\S]*?)<\/script>/)[1];
 const startup = fullScript.lastIndexOf('    refreshAdminState();');
 assert.ok(startup > 0, 'board startup exists');
@@ -115,6 +118,10 @@ async function main() {
   });
   vm.runInContext(script, context);
   const run = text => vm.runInContext(text, context);
+  run('setAdminState(true)');
+  assert.equal(element('adminControls').hidden, false, 'sign-in shows the export controls');
+  run('setAdminState(false)');
+  assert.equal(element('adminControls').hidden, true, 'sign-out hides the export controls');
   await run('refreshAttachmentAvailability()');
   assert.equal(element('attachmentControls').hidden, true, 'no card hides attachment controls');
   mounted = true;
@@ -170,6 +177,7 @@ async function main() {
   const fragment = run(`renderMarkdown("![photo](attachment:${id})", 1)`);
   const button = fragment.children[0].children[0].children[0];
   assert.equal(button.tag, 'button');
+  assert.equal(button.title, "Expand 'photo'");
   assert.match(button.children[0].src, /preview=1/);
   assert.equal(new URL(button.children[0].src, 'http://localhost').searchParams.get('name'),
     'photo-preview.jpg');
@@ -178,6 +186,7 @@ async function main() {
   const loadingStatus = fragment.children[0].children[0].children[1];
   assert.equal(loadingStatus.role, 'status');
   button.handlers.click();
+  assert.equal(button.title, "Cancel loading 'photo'");
   assert.equal(button.children[0], loaders[0], 'the loading original is visible immediately');
   assert.match(button.children[0].src, /image=1/);
   assert.equal(button['aria-expanded'], 'true');
@@ -188,6 +197,7 @@ async function main() {
   assert.match(loaders[0].src, /image=1/);
   assert.equal(new URL(loaders[0].src, 'http://localhost').searchParams.get('name'), 'photo');
   loaders[0].handlers.load();
+  assert.equal(button.title, "Collapse 'photo'");
   assert.match(button.children[0].src, /image=1/);
   assert.equal(new URL(button.children[0].src, 'http://localhost').searchParams.get('name'), 'photo');
   assert.equal(button['aria-expanded'], 'true');
@@ -326,6 +336,7 @@ async function main() {
   overrideFetch = async () => ({ status: 503, text: async () => 'SD storage busy' });
   const fullWrites = fullImage.srcWrites;
   await fullImage.handlers.error();
+  assert.equal(expanding.title, "Waiting to load 'retry'");
   assert.equal(expanding['aria-busy'], 'true');
   assert.match(expanding.className, /\bloading\b/);
   assert.equal(expandingContainer.children[1].textContent, 'Waiting to load image; retrying...');
@@ -363,7 +374,8 @@ async function main() {
   assert.doesNotMatch(unavailableButton.className, /\bloading\b/);
   assert.equal(unavailableButton['aria-expanded'], 'false');
   assert.match(unavailableButton.children[0].src, /preview=1/, 'unavailable original restores the preview');
-  assert.equal(unavailableContainer.children[1].textContent, 'Original missing unavailable');
+  assert.equal(unavailableButton.title, "Original 'missing' unavailable");
+  assert.equal(unavailableContainer.children[1].textContent, "Original 'missing' unavailable");
 
   const message = `[{ i: 18, t: 0, u: 'N0CALL', m: '![refresh](attachment:${id})', p: 'green',
     a: [{ id: '${id}', size: 2000000, previewSize: 256 }] }]`;

@@ -282,8 +282,6 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
 
     .section-head.feed-head { flex-wrap: wrap; }
     .feed-title { display: flex; align-items: center; gap: 12px; }
-    .board-actions { display: flex; gap: 8px; margin-left: auto; }
-
     .board-action-button {
       display: inline-flex;
       align-items: center;
@@ -676,9 +674,6 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           <span class="section-mark">02</span>
           <h2 id="boardTitle">Latest messages</h2>
         </div>
-        <div class="board-actions">
-          <a id="exportButton" class="board-action-button" href="/msg-board/api/messages/export.json" download="aredn-messages.json" title="Download all stored messages as JSON">Export Messages</a>
-        </div>
       </div>
       <p id="feedInfo" class="feed-info" aria-live="polite">Loading messages</p>
       <form id="searchForm" class="message-search">
@@ -710,6 +705,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       <p class="admin-note">For authorized operators. Ask the local deployment contact for access. Login helps prevent unintended changes.</p>
       <div id="adminControls" class="admin-controls" hidden>
         <button id="resetButton" type="button">Reset all messages</button>
+        <button id="exportButton" class="admin-secondary" type="button" title="Download all stored messages as JSON">Export Messages</button>
         <button id="importButton" class="admin-secondary" type="button">Import Messages</button>
         <button id="formatButton" class="admin-secondary" type="button">Format FFat</button>
         <input id="importFile" type="file" accept="application/json,.json" hidden>
@@ -1542,7 +1538,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             function updateImage(keepSource = false) {
               const showingOriginal = expanded && !loadingAttachments.has(key);
               button.className = showingOriginal ? 'attachment-preview expanded' : 'attachment-preview';
-              button.title = `${expanded ? 'Collapse' : 'Expand'} ${label}`;
+              button.title = `${expanded ? 'Collapse' : 'Expand'} '${label}'`;
               button.setAttribute('aria-expanded', String(showingOriginal));
               image.alt = label;
               if (!keepSource) {
@@ -1560,7 +1556,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
                   }
                   container.replaceWith(unavailablePlaceholder());
                 },
-                () => { visibleImage.alt = `Could not load ${label}; retrying...`; }));
+                () => { visibleImage.alt = `Could not load '${label}'; retrying...`; }));
               visibleImage.addEventListener('load', () => { visibleImage.alt = label; });
             }
             watchVisibleImage(image);
@@ -1580,7 +1576,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
               button.setAttribute('aria-expanded', 'true');
               button.setAttribute('aria-busy', 'true');
               const showWaiting = () => {
-                button.title = `Waiting to load ${label}`;
+                button.title = `Waiting to load '${label}'`;
                 loadingStatus.textContent = 'Waiting to load image; retrying...';
               };
               state.view = {
@@ -1598,14 +1594,14 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
                   button.classList.remove('loading');
                   button.removeAttribute('aria-busy');
                   updateImage(true);
-                  button.title = `Original ${label} unavailable`;
-                  loadingStatus.textContent = `Original ${label} unavailable`;
+                  button.title = `Original '${label}' unavailable`;
+                  loadingStatus.textContent = `Original '${label}' unavailable`;
                 },
                 waiting: showWaiting
               };
               if (state.waiting) showWaiting();
               else {
-                button.title = `Cancel loading ${label}`;
+                button.title = `Cancel loading '${label}'`;
                 loadingStatus.textContent = 'Loading image...';
               }
               if (start) {
@@ -1633,8 +1629,8 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
               expanded = !expanded;
               if (expanded && invalidAttachmentImages.has(`${attachment[3]}:image`)) {
                 expanded = false;
-                button.title = `Original ${label} unavailable`;
-                loadingStatus.textContent = `Original ${label} unavailable`;
+                button.title = `Original '${label}' unavailable`;
+                loadingStatus.textContent = `Original '${label}' unavailable`;
                 return;
               }
               if (expanded) {
