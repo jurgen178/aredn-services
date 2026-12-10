@@ -12,6 +12,12 @@ Add-Type -AssemblyName System.Net.Http
 $script:ApiBase = "$($BaseUri.TrimEnd('/'))/msg-board/api"
 $script:RetryDelays = @(250, 500, 1000, 2000, 4000, 4000, 4000, 4000)
 $script:BusyRetries = 0
+$script:ContentionWaves = 0
+$script:ContentionPosts = 0
+$script:ContentionReads = 0
+$script:ContentionWriterClient = $null
+$script:ContentionReaderClient = $null
+$script:CommunityAuthors = @()
 $script:SecureAdminPassword = $null
 $script:CreatedMessageIds = [System.Collections.Generic.List[uint32]]::new()
 $script:AttachmentIds = [System.Collections.Generic.List[string]]::new()
@@ -179,6 +185,115 @@ function Get-Sha256 {
   }
 }
 
+function Start-ContentionPost {
+  param([Parameter(Mandatory)] [pscustomobject] $Request)
+
+  $content = New-FormContent -Fields $Request.Fields
+  $httpRequest = [System.Net.Http.HttpRequestMessage]::new(
+    [System.Net.Http.HttpMethod]::Post, "$script:ApiBase/messages")
+  $httpRequest.Content = $content
+  $Request.HttpRequest = $httpRequest
+  $Request.Task = $Request.Client.SendAsync($httpRequest)
+}
+
+function Start-ContentionWave {
+  if ($script:ContentionWaves -ge 2) { return @() }
+
+  $requests = [System.Collections.Generic.List[object]]::new()
+  $path = '/messages?limit=100'
+  $requests.Add([pscustomobject]@{
+    Client = $script:ContentionReaderClient
+    Path = $path
+    Task = $script:ContentionReaderClient.GetAsync("$script:ApiBase$path")
+    Kind = 'read'
+    HttpRequest = $null
+  })
+
+  $userIndex = ($script:ContentionWaves + 1) % $script:CommunityAuthors.Count
+  $fields = @{
+    name = $script:CommunityAuthors[$userIndex]
+    text = "$script:RunTag-concurrent-user-$($script:ContentionWaves + 1)"
+    priority = 'green'
+  }
+  $post = [pscustomobject]@{
+    Client = $script:ContentionWriterClient
+    Path = '/messages'
+    Task = $null
+    Kind = 'post'
+    Fields = $fields
+    HttpRequest = $null
+  }
+  Start-ContentionPost -Request $post
+  $requests.Add($post)
+  $script:ContentionWaves++
+  $requests.ToArray()
+}
+
+function Complete-ContentionWave {
+  param([Parameter(Mandatory)] [object[]] $Requests)
+
+  foreach ($request in $Requests) {
+    for ($attempt = 0; $attempt -le $script:RetryDelays.Count; $attempt++) {
+      $response = $null
+      $retryBusy = $false
+      try {
+        $response = $request.Task.GetAwaiter().GetResult()
+        $statusCode = [int]$response.StatusCode
+        $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+        $body = [Text.Encoding]::UTF8.GetString($bytes)
+        if ($request.Kind -eq 'post' -and $statusCode -eq 202) {
+          $result = $body | ConvertFrom-Json
+          if (-not $result.accepted -or -not $result.id) {
+            throw "Concurrent user post returned an invalid success response: $body"
+          }
+          $script:CreatedMessageIds.Add([uint32]$result.id)
+          $script:ContentionPosts++
+          break
+        }
+        if ($request.Kind -eq 'read' -and $statusCode -eq 200) {
+          if ($request.Path -like '/messages*') {
+            $result = $body | ConvertFrom-Json
+            if ($null -eq $result.p) { throw 'Concurrent reader received an invalid message list.' }
+          }
+          elseif ($bytes.Length -eq 0) {
+            throw 'Concurrent reader received an empty image preview.'
+          }
+          $script:ContentionReads++
+          break
+        }
+
+        $detail = $body | ConvertFrom-Json -ErrorAction SilentlyContinue
+        $busy = $statusCode -eq 503 -and (
+          $detail.error -eq 'board_busy' -or
+          $detail.error -eq 'upload_busy' -or
+          $body -eq 'SD storage busy')
+        if (-not $busy -or $attempt -ge $script:RetryDelays.Count) {
+          throw "Concurrent $($request.Kind) request $($request.Path) returned HTTP ${statusCode}: $body"
+        }
+        $retryBusy = $true
+      }
+      finally {
+        if ($null -ne $response) { $response.Dispose() }
+        if ($null -ne $request.HttpRequest) {
+          $request.HttpRequest.Dispose()
+          $request.HttpRequest = $null
+        }
+      }
+
+      if ($retryBusy) {
+        $script:BusyRetries++
+        Start-Sleep -Milliseconds $script:RetryDelays[$attempt]
+        if ($request.Kind -eq 'post') {
+          Start-ContentionPost -Request $request
+        }
+        else {
+          $request.Task = $request.Client.GetAsync("$script:ApiBase$($request.Path)")
+        }
+      }
+    }
+  }
+}
+
 function New-AttachmentId {
   $id = [guid]::NewGuid().ToString('N')
   $script:AttachmentIds.Add($id)
@@ -196,12 +311,20 @@ function Send-UploadPart {
     $content = [System.Net.Http.ByteArrayContent]::new($Bytes)
     $content.Headers.ContentType =
       [System.Net.Http.Headers.MediaTypeHeaderValue]::new('application/octet-stream')
+    $contentionWave = if ($Part -eq 'data') { @(Start-ContentionWave) } else { @() }
     try {
       $response = Invoke-Api -Method POST `
         -Path "/attachments/upload?id=$Id&part=$Part" -Content $content
     }
     finally {
-      $content.Dispose()
+      try {
+        if ($contentionWave.Count -gt 0) {
+          Complete-ContentionWave -Requests $contentionWave
+        }
+      }
+      finally {
+        $content.Dispose()
+      }
     }
 
     if ($response.StatusCode -eq 201) {
@@ -226,12 +349,13 @@ function Upload-TestImage {
 function Send-TestMessage {
   param(
     [Parameter(Mandatory)] [string] $Text,
-    [Parameter(Mandatory)] [string] $Label
+    [Parameter(Mandatory)] [string] $Label,
+    [string] $Name = $script:Author
   )
 
   for ($attempt = 0; $attempt -le $script:RetryDelays.Count; $attempt++) {
     $response = Invoke-Form -Method POST -Path '/messages' -Fields @{
-      name = $script:Author
+      name = $Name
       text = $Text
       priority = 'green'
     }
@@ -289,12 +413,13 @@ function Wait-ForMutation {
 function Set-TestMessage {
   param(
     [Parameter(Mandatory)] [uint32] $Id,
-    [Parameter(Mandatory)] [string] $Text
+    [Parameter(Mandatory)] [string] $Text,
+    [string] $Name = $script:Author
   )
 
   for ($attempt = 0; $attempt -le 8; $attempt++) {
     $response = Invoke-Form -Method POST -Path "/admin/message?id=$Id" -Fields @{
-      name = $script:Author
+      name = $Name
       text = $Text
       priority = 'green'
     }
@@ -438,16 +563,38 @@ try {
   $script:SecureAdminPassword =
     Read-Host 'Admin password (input is hidden; held only in memory for cleanup)' -AsSecureString
   Connect-Admin
+  $script:CommunityAuthors = @("T1-$runId", "T2-$runId")
+  foreach ($role in @('writer', 'reader')) {
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    $handler.UseCookies = $false
+    $client = [System.Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [TimeSpan]::FromMinutes(2)
+    if ($role -eq 'writer') { $script:ContentionWriterClient = $client }
+    else { $script:ContentionReaderClient = $client }
+  }
 
   Write-Host ("Using existing {0:N1} MB image; each upload gets a fresh attachment ID." -f ($script:ImageBytes.Length / 1MB))
-  Write-Host "Creating $PostCount image posts for run $runId."
+  Write-Host 'Two users alternate image posts. During the first two uploads, one other post and one list read overlap, then wait/retry if busy.'
+  Write-Host 'Concurrency is limited to one upload, one community post, and one reader request.'
+  Write-Host "Creating $PostCount image posts across those users."
   $basePosts = [System.Collections.Generic.List[object]]::new()
   for ($index = 1; $index -le $PostCount; $index++) {
     $id = New-AttachmentId
     Upload-TestImage -Id $id
     $text = "$script:RunTag-base-$('{0:D2}' -f $index)`n`n![workflow-image.jpg](attachment:$id)"
-    $messageId = Send-TestMessage -Text $text -Label "Image post $index"
-    $basePosts.Add([pscustomobject]@{ MessageId = $messageId; AttachmentId = $id; Text = $text })
+    $userIndex = ($index - 1) % $script:CommunityAuthors.Count
+    $author = $script:CommunityAuthors[$userIndex]
+    $messageId = Send-TestMessage -Text $text -Label "Image post $index" -Name $author
+    $basePosts.Add([pscustomobject]@{
+      MessageId = $messageId
+      AttachmentId = $id
+      Text = $text
+      Author = $author
+    })
+    $saved = Get-TestMessage -Id $messageId
+    if ($saved.u -ne $author -or $saved.m -notmatch [regex]::Escape("attachment:$id")) {
+      throw "Image post $index was not visible with the expected author and attachment."
+    }
     Write-Host ("  created image post {0}/{1} (message {2})" -f $index, $PostCount, $messageId)
   }
 
@@ -455,7 +602,8 @@ try {
   $addedImageId = New-AttachmentId
   Upload-TestImage -Id $addedImageId
   Set-TestMessage -Id $addTarget.MessageId `
-    -Text "$($addTarget.Text)`n`n![added-image.jpg](attachment:$addedImageId)"
+    -Text "$($addTarget.Text)`n`n![added-image.jpg](attachment:$addedImageId)" `
+    -Name $addTarget.Author
   $editedWithImage = Get-TestMessage -Id $addTarget.MessageId
   if ($editedWithImage.m -notmatch [regex]::Escape("attachment:$addedImageId")) {
     throw 'The added image reference was not present after the message edit.'
@@ -463,7 +611,8 @@ try {
   Write-Host "  added a second image to message $($addTarget.MessageId)"
 
   $removeTarget = $basePosts[1]
-  Set-TestMessage -Id $removeTarget.MessageId -Text "$script:RunTag-image-removed"
+  Set-TestMessage -Id $removeTarget.MessageId `
+    -Text "$script:RunTag-image-removed" -Name $removeTarget.Author
   $editedWithoutImage = Get-TestMessage -Id $removeTarget.MessageId
   if ($editedWithoutImage.m -match 'attachment:[0-9a-f]{32}') {
     throw 'The removed image reference remained in the edited message.'
@@ -475,7 +624,7 @@ try {
   Upload-TestImage -Id $newImageId
   $newMessageId = Send-TestMessage `
     -Text "$script:RunTag-new-post`n`n![new-workflow-image.jpg](attachment:$newImageId)" `
-    -Label 'New image post'
+    -Label 'New image post' -Name $script:CommunityAuthors[0]
   Write-Host "  created a new image post (message $newMessageId)"
 
   foreach ($post in $basePosts) {
@@ -488,8 +637,8 @@ try {
   Assert-ImageMatches -Id $addedImageId
   Assert-ImageMatches -Id $newImageId
 
-  Write-Host ("PASS: {0} base posts, image added, image removed, new image post; upload busy retries: {1}" -f `
-    $PostCount, $script:BusyRetries) -ForegroundColor Green
+  Write-Host ("PASS: {0} image posts across 2 users; {1} bounded contention posts and {2} reads; image add/remove/new-post workflow; {3} busy retries" -f `
+    $PostCount, $script:ContentionPosts, $script:ContentionReads, $script:BusyRetries) -ForegroundColor Green
 }
 catch {
   $testFailure = $_
@@ -499,7 +648,7 @@ finally {
     try {
       $messages = @(Get-Messages)
       $runMessages = @($messages | Where-Object {
-        $_.u -eq $script:Author -and $_.m -like "*$script:RunTag*"
+        $_.m -like "*$script:RunTag*"
       })
       foreach ($message in $runMessages) {
         if ($script:CreatedMessageIds -notcontains [uint32]$message.i) {
@@ -534,7 +683,7 @@ finally {
     }
     try {
       $remaining = @(Get-Messages | Where-Object {
-        $_.u -eq $script:Author -and $_.m -like "*$script:RunTag*"
+        $_.m -like "*$script:RunTag*"
       })
       if ($remaining.Count -gt 0) {
         $left = ($remaining | ForEach-Object { [string]$_.i }) -join ', '
@@ -551,6 +700,12 @@ finally {
   }
   if ($null -ne $script:SecureAdminPassword) {
     $script:SecureAdminPassword.Dispose()
+  }
+  if ($null -ne $script:ContentionWriterClient) {
+    $script:ContentionWriterClient.Dispose()
+  }
+  if ($null -ne $script:ContentionReaderClient) {
+    $script:ContentionReaderClient.Dispose()
   }
   $script:Client.Dispose()
 }
