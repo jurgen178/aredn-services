@@ -17,6 +17,7 @@ struct File
 {
   std::vector<uint8_t>* data = nullptr;
   bool failWrites = false;
+  bool* failReads = nullptr;
   size_t maxWriteLength = SIZE_MAX;
   bool directory = false;
   std::string filename;
@@ -40,7 +41,7 @@ struct File
   }
   size_t read(uint8_t* output, size_t length)
   {
-    if (!data) return 0;
+    if (!data || (failReads && *failReads)) return 0;
     const size_t count = std::min(length, data->size() - position);
     std::memcpy(output, data->data() + position, count);
     position += count;
@@ -62,6 +63,8 @@ struct FakeSD
   uint32_t frequency = 0;
   bool pathCorrect = false;
   bool failOpen = false;
+  bool failRead = false;
+  size_t openCount = 0;
   bool failWrite = false;
   size_t maxWriteLength = SIZE_MAX;
   bool failRename = false;
@@ -88,12 +91,14 @@ struct FakeSD
   bool mkdir(const char* path) { files[path] = {}; return true; }
   File open(const char* path, const char* mode)
   {
+    ++openCount;
     if (failOpen) return {};
     if (std::strcmp(mode, FILE_WRITE) == 0) files[path] = {};
     if (!exists(path)) return {};
     File result;
     result.data = &files[path];
     result.failWrites = failWrite;
+    result.failReads = &failRead;
     result.maxWriteLength = maxWriteLength;
     result.filename = path;
     if (std::strcmp(path, "/board-attachments/staging") == 0 ||

@@ -1303,11 +1303,18 @@ void abortUnfinishedImport(const ImportUploadState* state)
   }
 }
 
-bool cleanUnusedAttachments()
+bool cleanUnusedAttachments(bool& deferred)
 {
+  deferred = false;
   if (!sdAttachmentStorage.mountedAtStartup() || attachmentCommitMutex == nullptr ||
       xSemaphoreTake(attachmentCommitMutex, portMAX_DELAY) != pdTRUE)
     return false;
+  if (SdAttachmentResponse::activeTransfers() != 0)
+  {
+    deferred = true;
+    xSemaphoreGive(attachmentCommitMutex);
+    return false;
+  }
   if (importUploadActive.load(std::memory_order_acquire) ||
       importJobState.load(std::memory_order_acquire) == ImportJobState::Running)
   {
@@ -1369,8 +1376,16 @@ void attachmentCleanupTask(void*)
 {
   while (attachmentCleanupRequested.exchange(false))
   {
-    if (!cleanUnusedAttachments())
-      Serial.println("SD attachment cleanup could not be completed");
+    bool deferred = false;
+    if (!cleanUnusedAttachments(deferred))
+    {
+      if (deferred)
+      {
+        attachmentCleanupRequested.store(true);
+        vTaskDelay(pdMS_TO_TICKS(500));
+      }
+      else Serial.println("SD attachment cleanup could not be completed");
+    }
   }
   attachmentCleanupRunning.store(false);
   if (attachmentCleanupRequested.load()) requestAttachmentCleanup();
@@ -3223,13 +3238,31 @@ void registerRoutes()
           return;
         }
       }
-      file.close();
       AsyncWebServerResponse* response = nullptr;
       if (size == 0)
+      {
+        file.close();
         response = request->beginResponse(200, contentType, "");
+      }
       else
-        response = new (std::nothrow) SdAttachmentResponse(
-            contentType, size, filename, attachmentCommitMutex);
+      {
+        if (!file.seek(0))
+        {
+          file.close();
+          Serial.println("Could not rewind SD attachment");
+          request->send(500, "text/plain", "Could not read attachment");
+          return;
+        }
+        SdAttachmentResponse* attachmentResponse = new (std::nothrow) SdAttachmentResponse(
+            contentType, size, file, attachmentCommitMutex);
+        if (attachmentResponse != nullptr && !attachmentResponse->ready())
+        {
+          delete attachmentResponse;
+          attachmentResponse = nullptr;
+        }
+        if (attachmentResponse == nullptr) file.close();
+        response = attachmentResponse;
+      }
       if (response == nullptr)
       {
         request->send(500, "text/plain", "Could not open attachment");
@@ -3812,10 +3845,14 @@ void loop()
     if (sdAttachmentStorage.mountedAtStartup() &&
         (!sdStatsValid || now - lastSdStatsRefresh >= SD_STATS_INTERVAL_MS) &&
         attachmentCommitMutex != nullptr && !sdAttachmentStorage.uploadActive() &&
+        SdAttachmentResponse::activeTransfers() == 0 &&
         xSemaphoreTake(attachmentCommitMutex, 0) == pdTRUE)
     {
-      sdStatsValid = sdAttachmentStorage.refreshStats() || sdStatsValid;
-      lastSdStatsRefresh = now;
+      if (SdAttachmentResponse::activeTransfers() == 0)
+      {
+        sdStatsValid = sdAttachmentStorage.refreshStats() || sdStatsValid;
+        lastSdStatsRefresh = now;
+      }
       xSemaphoreGive(attachmentCommitMutex);
     }
     // Refresh the cached latest post only when a write changes the board revision.

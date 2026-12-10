@@ -52,47 +52,79 @@ int main()
   assert(storage.promote(id, false) && storage.committed(id, false));
   const char* dataPath = "/board-attachments/files/0123456789abcdef0123456789abcdef.data.file";
   uint8_t block[2]{};
-  size_t blockSize = 0;
-  assert(SdAttachmentStorage::readBlock(dataPath, block, sizeof(block), 0, blockSize));
-  assert(blockSize == 2 && block[0] == 1 && block[1] == 2);
-  assert(SdAttachmentStorage::readBlock(dataPath, block, sizeof(block), 2, blockSize));
-  assert(blockSize == 1 && block[0] == 3);
-  assert(!SdAttachmentStorage::readBlock(dataPath, block, sizeof(block), 4, blockSize));
-  SD.failOpen = true;
-  assert(!SdAttachmentStorage::readBlock(dataPath, block, sizeof(block), 0, blockSize));
-  assert(blockSize == 0);
-  SD.failOpen = false;
-  assert(!SdAttachmentStorage::readBlock("/board-attachments/files/missing", block,
-                                         sizeof(block), 0, blockSize));
   FakeMutex mutex;
-  SdAttachmentResponse response("application/octet-stream", 3, dataPath, &mutex);
-  assert(response._sourceValid());
-  assert(response._fillBuffer(block, sizeof(block)) == 2);
-  assert(!mutex.held && block[0] == 1 && block[1] == 2);
-  assert(response._fillBuffer(block, sizeof(block)) == 1 && block[0] == 3);
-  SdAttachmentResponse brieflyBusy("application/octet-stream", 3, dataPath, &mutex);
-  mutex.available = false;
-  mutex.availableAfterWait = true;
-  assert(brieflyBusy._fillBuffer(block, sizeof(block)) == 2);
-  assert(brieflyBusy._sourceValid() && block[0] == 1 && block[1] == 2);
-  mutex.availableAfterWait = false;
-  SdAttachmentResponse busyResponse("application/octet-stream", 3, dataPath, &mutex);
-  mutex.available = false;
-  assert(busyResponse._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);
-  assert(!busyResponse._sourceValid() && !mutex.held);
+  {
+    SdAttachmentResponse response("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
+    assert(response.ready() && SdAttachmentResponse::activeTransfers() == 1);
+    assert(response._fillBuffer(block, sizeof(block)) == 2);
+    assert(!mutex.held && block[0] == 1 && block[1] == 2);
+    assert(response._fillBuffer(block, sizeof(block)) == 1 && block[0] == 3);
+    assert(SdAttachmentResponse::activeTransfers() == 0);
+    assert(response._fillBuffer(block, sizeof(block)) == 0);
+  }
+  {
+    SdAttachmentResponse brieflyBusy("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
+    mutex.available = false;
+    mutex.availableAfterWait = true;
+    assert(brieflyBusy._fillBuffer(block, sizeof(block)) == 2);
+    assert(brieflyBusy._sourceValid() && block[0] == 1 && block[1] == 2);
+    mutex.availableAfterWait = false;
+  }
+  assert(SdAttachmentResponse::activeTransfers() == 0);
+  {
+    SdAttachmentResponse interrupted("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
+    assert(interrupted._fillBuffer(block, 1) == 1);
+    SD.failRead = true;
+    assert(interrupted._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);
+    assert(!interrupted._sourceValid() && !mutex.held);
+    assert(SdAttachmentResponse::activeTransfers() == 0);
+    SD.failRead = false;
+  }
+  {
+    SdAttachmentResponse busy("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
+    assert(busy._fillBuffer(block, 1) == 1);
+    mutex.available = false;
+    assert(busy._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);
+    assert(!busy._sourceValid() && !mutex.held);
+  }
+  assert(SdAttachmentResponse::activeTransfers() == 1);
+  assert(deferredTask().function != nullptr);
   mutex.available = true;
-  SdAttachmentResponse busyLater("application/octet-stream", 3, dataPath, &mutex);
-  assert(busyLater._fillBuffer(block, 1) == 1);
-  mutex.available = false;
-  assert(busyLater._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);
-  assert(!busyLater._sourceValid() && !mutex.held);
-  mutex.available = true;
-  SdAttachmentResponse interrupted("application/octet-stream", 3, dataPath, &mutex);
-  assert(interrupted._fillBuffer(block, 1) == 1);
-  SD.failOpen = true;
-  assert(interrupted._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);
-  assert(!interrupted._sourceValid() && !mutex.held);
-  SD.failOpen = false;
+  runDeferredTask();
+  assert(SdAttachmentResponse::activeTransfers() == 0 && !mutex.held);
+  {
+    SdAttachmentResponse first("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
+    SdAttachmentResponse second("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
+    assert(SdAttachmentResponse::activeTransfers() == 2);
+    assert(first._fillBuffer(block, sizeof(block)) == 2);
+    assert(first._fillBuffer(block, sizeof(block)) == 1);
+    assert(SdAttachmentResponse::activeTransfers() == 1);
+  }
+  assert(SdAttachmentResponse::activeTransfers() == 0);
+
+  const char* bigPath = "/board-attachments/files/2123456789abcdef0123456789abcdef.data.file";
+  std::vector<uint8_t> downloadBytes(4468352);
+  for (size_t i = 0; i < downloadBytes.size(); ++i)
+    downloadBytes[i] = static_cast<uint8_t>(i);
+  SD.files[bigPath] = downloadBytes;
+  SD.openCount = 0;
+  {
+    File file = SD.open(bigPath, FILE_READ);
+    SdAttachmentResponse largeResponse("application/octet-stream", downloadBytes.size(), file, &mutex);
+    uint8_t networkBlock[1436];
+    size_t downloaded = 0;
+    while (downloaded < downloadBytes.size())
+    {
+      const size_t count = largeResponse._fillBuffer(networkBlock, sizeof(networkBlock));
+      assert(count > 0 && count <= sizeof(networkBlock));
+      assert(std::memcmp(networkBlock, downloadBytes.data() + downloaded, count) == 0);
+      downloaded += count;
+      assert(!mutex.held);
+    }
+    assert(SD.openCount == 1);
+    assert(SdAttachmentResponse::activeTransfers() == 0);
+  }
+  SD.files.erase(bigPath);
   assert(storage.rollback(id, false) && storage.staged(id, false));
 
   constexpr char largeId[] = "2123456789abcdef0123456789abcdef";

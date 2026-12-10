@@ -1236,61 +1236,52 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       renderMessages(loadedMessages);
     }
 
+    const ATTACHMENT_PROBE_TIMEOUT_MS = 8000;
+    const ATTACHMENT_MAX_BROKEN_RESPONSES = 5;
+    const ATTACHMENT_MAX_TRANSIENT_FAILURES = 20;
+
     function attachmentImageRetry(image, isCurrent, onUnavailable, onWaiting) {
       let delay = 500;
+      let brokenResponses = 0;
+      let transientFailures = 0;
       return async () => {
         if (!isCurrent()) return;
         const source = image.src;
         const stillCurrent = () => isCurrent() && image.src === source;
         console.error('Attachment image failed to load; checking storage:', source);
         onWaiting();
+        // An img error does not expose the HTTP status, so probe the URL. Only the
+        // status is read; aborting the request keeps the probe from transferring the file.
+        let outcome = 'transient';
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), ATTACHMENT_PROBE_TIMEOUT_MS);
         try {
-          // An img error does not expose the HTTP status; probe only after a failure.
-          const response = await fetch(source, { cache: 'no-store' });
-          if (!stillCurrent()) {
-            if (response.body) await response.body.cancel();
-            return;
-          }
-          if (response.status === 404 || response.status === 415) {
-            if (response.body) await response.body.cancel();
-            if (stillCurrent()) onUnavailable();
-            return;
-          }
-          if (response.status === 503 && (await response.text()) === 'SD storage unavailable') {
-            if (stillCurrent()) onUnavailable();
-            return;
-          }
-          if (response.ok) {
-            const blob = await response.blob();
-            if (!stillCurrent()) return;
-            try {
-              if (typeof createImageBitmap === 'function') {
-                const bitmap = await createImageBitmap(blob);
-                bitmap.close();
-              } else {
-                const objectUrl = URL.createObjectURL(blob);
-                try {
-                  const probe = new Image();
-                  await new Promise((resolve, reject) => {
-                    probe.addEventListener('load', resolve);
-                    probe.addEventListener('error', () => reject(new Error('Invalid image')));
-                    probe.src = objectUrl;
-                  });
-                } finally {
-                  URL.revokeObjectURL(objectUrl);
-                }
-              }
-            } catch (error) {
-              console.error('Attachment image cannot be decoded:', error);
-              if (stillCurrent()) onUnavailable('invalid');
-              return;
-            }
-          }
-          if (response.body && !response.bodyUsed) await response.body.cancel();
+          const response = await fetch(source, { cache: 'no-store', signal: controller.signal });
+          if (response.status === 404 || response.status === 415) outcome = 'missing';
+          else if (response.status === 503 && (await response.text()) === 'SD storage unavailable') outcome = 'missing';
+          else if (response.ok) outcome = 'broken';
         } catch (error) {
           console.error('Could not check attachment image:', error);
+        } finally {
+          window.clearTimeout(timeout);
+          controller.abort();
         }
         if (!stillCurrent()) return;
+        if (outcome === 'missing') {
+          onUnavailable();
+          return;
+        }
+        // The server answers but the image still fails: interrupted or corrupt data.
+        if (outcome === 'broken' && ++brokenResponses >= ATTACHMENT_MAX_BROKEN_RESPONSES) {
+          console.error('Attachment image cannot be loaded:', source);
+          onUnavailable('invalid');
+          return;
+        }
+        if (outcome === 'transient' && ++transientFailures >= ATTACHMENT_MAX_TRANSIENT_FAILURES) {
+          console.error('Attachment image unreachable:', source);
+          onUnavailable();
+          return;
+        }
         const retryDelay = delay + Math.random() * delay * 0.25;
         delay = Math.min(delay * 2, 10000);
         window.setTimeout(() => {

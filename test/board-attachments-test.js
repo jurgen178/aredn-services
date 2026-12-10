@@ -62,6 +62,7 @@ async function main() {
   let decodeFailure = false;
   const loaders = [];
   const timers = [];
+  const probeTimeouts = [];
   const body = makeElement('body');
   const revokedUrls = [];
   const context = vm.createContext({
@@ -72,7 +73,16 @@ async function main() {
       createDocumentFragment: () => makeElement('#fragment'),
       addEventListener() {}, body
     },
-    window: { confirm: () => confirmResize, setTimeout(fn) { timers.push(fn); return timers.length; } },
+    window: {
+      confirm: () => confirmResize,
+      setTimeout(fn, ms) {
+        if (ms === 8000) { probeTimeouts.push(fn); return 0; }
+        timers.push(fn);
+        return timers.length;
+      },
+      clearTimeout() {}
+    },
+    AbortController,
     Image: function () { const image = makeElement('img'); loaders.push(image); return image; },
     crypto: { getRandomValues(bytes) { bytes.fill(++nextId); return bytes; } },
     createImageBitmap: async () => {
@@ -156,19 +166,58 @@ async function main() {
   assert.equal(broken.replacement.textContent, '📎 gone (unavailable)');
   const corruptId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
   const corrupt = run(`renderMarkdown("![corrupt](attachment:${corruptId})", 7)`).children[0].children[0];
-  overrideFetch = async () => ({ ok: true, status: 200, blob: async () => new Blob(['corrupt']) });
-  decodeFailure = true;
-  await corrupt.children[0].children[0].handlers.error();
+  let probeSignal;
+  let probeBodyRead = false;
+  overrideFetch = async (url, options) => {
+    probeSignal = options.signal;
+    return {
+      ok: true, status: 200,
+      blob: async () => { probeBodyRead = true; return new Blob(['corrupt']); }
+    };
+  };
+  const corruptImage = corrupt.children[0].children[0];
+  for (let attempt = 1; attempt < 5; attempt++) {
+    await corruptImage.handlers.error();
+    assert.equal(corrupt.replacement, undefined, 'an image that still fails is retried first');
+    assert.equal(probeSignal.aborted, true, 'the probe request is aborted after reading the status');
+    timers.shift()();
+  }
+  await corruptImage.handlers.error();
+  assert.equal(probeBodyRead, false, 'the probe never downloads the file');
   assert.equal(corrupt.replacement.textContent, '📎 corrupt (unavailable)');
   assert.equal(run(`renderMarkdown("![corrupt](attachment:${corruptId})", 7)`)
     .children[0].children[0].textContent, '📎 corrupt (unavailable)',
   'rerender does not retry corrupt data');
   assert.equal(timers.length, 0, 'invalid image data is not retried indefinitely');
-  decodeFailure = false;
   const valid = run(`renderMarkdown("![valid](attachment:${id})", 6)`).children[0].children[0];
   await valid.children[0].children[0].handlers.error();
-  assert.equal(valid.replacement, undefined, 'a decodable image is retried');
+  assert.equal(valid.replacement, undefined, 'a reachable image is retried');
   timers.shift()();
+
+  const unreachable = run(`renderMarkdown("![unreachable](attachment:${id})", 14)`).children[0].children[0];
+  const unreachableImage = unreachable.children[0].children[0];
+  overrideFetch = async (url, options) => new Promise((resolve, reject) => {
+    options.signal.addEventListener('abort', () => reject(new Error('aborted')));
+  });
+  const stalled = unreachableImage.handlers.error();
+  await new Promise(setImmediate);
+  probeTimeouts.pop()();
+  await stalled;
+  assert.equal(unreachable.replacement, undefined, 'a stalled probe times out and is retried');
+  assert.equal(timers.length, 1);
+  timers.shift()();
+  overrideFetch = async () => { throw new Error('offline'); };
+  for (let attempt = 2; attempt < 20; attempt++) {
+    await unreachableImage.handlers.error();
+    assert.equal(unreachable.replacement, undefined, 'transient failures keep retrying');
+    timers.shift()();
+  }
+  await unreachableImage.handlers.error();
+  assert.equal(unreachable.replacement.textContent, '📎 unreachable (unavailable)',
+    'an unreachable image stops retrying');
+  assert.equal(timers.length, 0);
+  assert.equal(run(`invalidAttachmentImages.has('${id}:preview')`), false,
+    'unreachable images are not remembered as invalid');
   overrideFetch = async () => ({ status: 503, text: async () => 'SD storage busy' });
   const busy = run(`renderMarkdown("![busy](attachment:${id})", 8)`).children[0].children[0];
   const busyImage = busy.children[0].children[0];
@@ -305,18 +354,7 @@ async function main() {
   assert.equal(retryLoader.srcWrites, 1, 'cancelling after refresh stops the pending retry');
   assert.equal(updatedRetry.children[1].textContent, '');
 
-  const bitmapDecoder = context.createImageBitmap;
-  context.createImageBitmap = undefined;
-  overrideFetch = async () => ({ ok: true, status: 200, blob: async () => new Blob(['corrupt']) });
-  const fallback = run(`renderMarkdown("![fallback](attachment:cccccccccccccccccccccccccccccccc)", 13)`)
-    .children[0].children[0];
-  const decoding = fallback.children[0].children[0].handlers.error();
-  await new Promise(setImmediate);
-  loaders.at(-1).handlers.error();
-  await decoding;
-  assert.equal(fallback.replacement.textContent, '📎 fallback (unavailable)');
-  assert.deepEqual(revokedUrls.splice(0), ['blob:download']);
-  context.createImageBitmap = bitmapDecoder;
+  overrideFetch = null;
 
   let downloadAttempts = 0;
   overrideFetch = async () => ++downloadAttempts === 1
