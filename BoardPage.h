@@ -382,26 +382,11 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     .attachment-item button { min-height: 34px; padding: 0 10px; }
     .attachment-image { display: inline-flex; flex-direction: column; align-items: flex-start; max-width: 100%; vertical-align: middle; }
     .attachment-preview { position: relative; display: inline-block; max-width: 180px; padding: 0; background: transparent; }
+    .attachment-preview:hover:not(:disabled) { background: transparent; }
     .attachment-preview img { display: block; max-width: 100%; max-height: 150px; }
     .attachment-preview.expanded { max-width: 100%; }
     .attachment-preview.expanded img { max-height: none; }
     .attachment-preview.loading { cursor: progress; }
-    .attachment-preview.loading img { opacity: 0.5; }
-    .attachment-preview.loading::after {
-      content: '';
-      position: absolute;
-      top: 50%;
-      left: 50%;
-      width: 30px;
-      height: 30px;
-      margin: -15px 0 0 -15px;
-      border: 3px solid rgb(255 255 255 / 45%);
-      border-top-color: #fff;
-      border-radius: 50%;
-      background: rgb(23 59 51 / 75%);
-      animation: spin 0.8s linear infinite;
-      pointer-events: none;
-    }
     .attachment-loading-status { color: var(--muted); font-size: 0.85em; }
     .attachment-loading-status:not(:empty) { margin-top: 3px; }
     .attachment-caption { margin-top: 3px; color: var(--muted); font-size: 0.85em; }
@@ -1503,15 +1488,17 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             updateImage();
             button.append(image);
             function loadOriginal() {
-              // Keep the preview visible, dimmed, until the original has fully arrived;
-              // switching sources earlier shows a half-loaded image on slow mesh links.
               let state = loadingAttachments.get(key);
               const start = !state;
               if (start) {
                 state = { image: new Image(), waiting: false, view: null };
                 loadingAttachments.set(key, state);
               }
+              state.image.alt = label;
+              button.replaceChildren(state.image);
+              button.classList.add('expanded');
               button.classList.add('loading');
+              button.setAttribute('aria-expanded', 'true');
               button.setAttribute('aria-busy', 'true');
               const showWaiting = () => {
                 button.title = `Waiting to load ${label}`;
@@ -1528,8 +1515,10 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
                 },
                 unavailable() {
                   expanded = false;
+                  button.replaceChildren(image);
                   button.classList.remove('loading');
                   button.removeAttribute('aria-busy');
+                  updateImage(true);
                   button.title = `Original ${label} unavailable`;
                   loadingStatus.textContent = `Original ${label} unavailable`;
                 },
@@ -1574,7 +1563,12 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
                 loadOriginal();
               } else {
                 expandedAttachments.delete(key);
+                const state = loadingAttachments.get(key);
                 loadingAttachments.delete(key);
+                if (state) {
+                  state.image.removeAttribute('src');
+                  button.replaceChildren(image);
+                }
                 button.classList.remove('loading');
                 button.removeAttribute('aria-busy');
                 loadingStatus.textContent = '';

@@ -34,7 +34,10 @@ function makeElement(tag) {
       this.selectionStart = this.selectionEnd = start + text.length;
     },
     setAttribute(name, value) { this[name] = value; }, getAttribute(name) { return this[name]; },
-    removeAttribute(name) { delete this[name]; }, focus() {},
+    removeAttribute(name) {
+      if (name === 'src') this._src = '';
+      else delete this[name];
+    }, focus() {},
     showModal() { this.open = true; }, close() { this.open = false; },
     getContext() { return { fillRect() {}, drawImage() {} }; },
     toBlob(callback) { callback(new Blob(['jpeg'], { type: 'image/jpeg' })); }
@@ -137,7 +140,10 @@ async function main() {
   const loadingStatus = fragment.children[0].children[0].children[1];
   assert.equal(loadingStatus.role, 'status');
   button.handlers.click();
-  assert.match(button.children[0].src, /preview=1/, 'preview stays until the original is loaded');
+  assert.equal(button.children[0], loaders[0], 'the loading original is visible immediately');
+  assert.match(button.children[0].src, /image=1/);
+  assert.equal(button['aria-expanded'], 'true');
+  assert.match(button.className, /expanded/);
   assert.equal(button['aria-busy'], 'true');
   assert.match(button.className, /\bloading\b/);
   assert.equal(loadingStatus.textContent, 'Loading image...');
@@ -283,7 +289,7 @@ async function main() {
   assert.equal(expanding['aria-busy'], 'true');
   assert.match(expanding.className, /\bloading\b/);
   assert.equal(expandingContainer.children[1].textContent, 'Waiting to load image; retrying...');
-  assert.match(expanding.children[0].src, /preview=1/, 'preview remains during a retry');
+  assert.equal(expanding.children[0], fullImage, 'the original remains visible during a retry');
   timers.shift()();
   assert.equal(fullImage.srcWrites, fullWrites + 1);
   fullImage.handlers.load();
@@ -298,6 +304,7 @@ async function main() {
   await cancelledLoader.handlers.error();
   const cancelledWrites = cancelledLoader.srcWrites;
   cancelled.handlers.click();
+  assert.equal(cancelledLoader.src, '', 'collapse stops the original download');
   timers.shift()();
   assert.equal(cancelledLoader.srcWrites, cancelledWrites, 'collapse cancels the original retry');
   assert.equal(cancelled['aria-busy'], undefined);
@@ -314,6 +321,8 @@ async function main() {
   await loaders.at(-1).handlers.error();
   assert.equal(unavailableButton['aria-busy'], undefined);
   assert.doesNotMatch(unavailableButton.className, /\bloading\b/);
+  assert.equal(unavailableButton['aria-expanded'], 'false');
+  assert.match(unavailableButton.children[0].src, /preview=1/, 'unavailable original restores the preview');
   assert.equal(unavailableContainer.children[1].textContent, 'Original missing unavailable');
 
   const message = `[{ i: 18, t: 0, u: 'N0CALL', m: '![refresh](attachment:${id})', p: 'green',
@@ -326,8 +335,9 @@ async function main() {
   run(`renderMessages(${message})`);
   const newContainer = element('messageList').children[0].children[1].children[0].children[0].children[0];
   const newButton = newContainer.children[0];
-  assert.match(newButton.children[0].src, /preview=1/, 'refresh keeps the preview during loading');
+  assert.equal(newButton.children[0], oldLoader, 'refresh keeps the loading original visible');
   assert.match(newButton.className, /\bloading\b/);
+  assert.equal(newButton['aria-expanded'], 'true');
   assert.equal(newContainer.children[2].textContent, 'Loading image...');
   assert.equal(loaders.length, loaderCount, 'refresh keeps the original download');
   run(`renderMessages(${message})`);
