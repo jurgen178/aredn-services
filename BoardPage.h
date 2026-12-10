@@ -1156,6 +1156,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     });
 
     async function uploadAttachments(attachments = selectedAttachments, progress = setFormStatus) {
+      const busyRetryDelays = [250, 500, 1000, 2000, 4000, 4000, 4000, 4000];
       for (const attachment of attachments) {
         for (const part of ['data', 'preview']) {
           const blob = part === 'data' ? attachment.file : attachment.preview;
@@ -1163,27 +1164,33 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           if (!blob || attachment[flag]) continue;
           progress(`Uploading ${attachment.name}${part === 'preview' ? ' preview' : ''}...`);
           let response;
-          try {
-            response = await fetch(
-              `${API_BASE}/attachments/upload?id=${attachment.id}&part=${part}`,
-              { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
-          } catch (error) {
-            attachment[`${flag}Uncertain`] = true;
-            throw new Error('Upload status unknown. Retry to check the stored file.');
-          }
-          if (response.status === 409 && attachment[`${flag}Uncertain`]) {
-            const check = await fetch(`${API_BASE}/attachments/staged?id=${attachment.id}&part=${part}`,
-              { cache: 'no-store' });
-            if (check.ok && (await check.json()).size === blob.size) {
-              attachment[flag] = true;
-              attachment[`${flag}Uncertain`] = false;
-              continue;
+          for (let retry = 0; ; retry++) {
+            try {
+              response = await fetch(
+                `${API_BASE}/attachments/upload?id=${attachment.id}&part=${part}`,
+                { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
+            } catch (error) {
+              attachment[`${flag}Uncertain`] = true;
+              throw new Error('Upload status unknown. Retry to check the stored file.');
             }
-          }
-          if (!response.ok) {
+            if (response.ok) break;
+            if (response.status === 409 && attachment[`${flag}Uncertain`]) {
+              const check = await fetch(`${API_BASE}/attachments/staged?id=${attachment.id}&part=${part}`,
+                { cache: 'no-store' });
+              if (check.ok && (await check.json()).size === blob.size) {
+                attachment[flag] = true;
+                attachment[`${flag}Uncertain`] = false;
+                break;
+              }
+            }
             const detail = await response.json().catch(() => ({}));
-            throw new Error(`Upload failed: ${detail.error || response.status}`);
+            if (detail.error !== 'upload_busy' || retry >= busyRetryDelays.length) {
+              throw new Error(`Upload failed: ${detail.error || response.status}`);
+            }
+            progress(`SD storage is busy; retrying ${attachment.name}...`);
+            await new Promise(resolve => window.setTimeout(resolve, busyRetryDelays[retry]));
           }
+          if (attachment[flag]) continue;
           attachment[flag] = true;
           attachment[`${flag}Uncertain`] = false;
         }

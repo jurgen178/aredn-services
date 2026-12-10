@@ -65,10 +65,11 @@ int main()
   {
     SdAttachmentResponse brieflyBusy("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
     mutex.available = false;
-    mutex.availableAfterWait = true;
-    assert(brieflyBusy._fillBuffer(block, sizeof(block)) == 2);
-    assert(brieflyBusy._sourceValid() && block[0] == 1 && block[1] == 2);
-    mutex.availableAfterWait = false;
+    assert(brieflyBusy._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);
+    assert(brieflyBusy._sourceValid() && !mutex.held);
+    mutex.available = true;
+    assert(brieflyBusy._fillBuffer(block, sizeof(block)) == 3);
+    assert(block[0] == 1 && block[1] == 2 && block[2] == 3);
   }
   assert(SdAttachmentResponse::activeTransfers() == 0);
   {
@@ -76,16 +77,30 @@ int main()
     assert(interrupted._fillBuffer(block, 1) == 1);
     SD.failRead = true;
     assert(interrupted._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);
-    assert(!interrupted._sourceValid() && !mutex.held);
+    assert(interrupted._sourceValid() && !mutex.held);
+    SD.failRead = false;
+    assert(interrupted._fillBuffer(block, sizeof(block)) == 2);
+    assert(block[0] == 2 && block[1] == 3);
     assert(SdAttachmentResponse::activeTransfers() == 0);
+  }
+  {
+    SdAttachmentResponse unreadable("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
+    SD.failRead = true;
+    for (unsigned attempt = 0; attempt < 4; ++attempt)
+    {
+      assert(unreadable._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);
+      assert(unreadable._sourceValid() == (attempt < 3));
+      assert(!mutex.held);
+    }
     SD.failRead = false;
   }
+  assert(SdAttachmentResponse::activeTransfers() == 0);
   {
     SdAttachmentResponse busy("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
     assert(busy._fillBuffer(block, 1) == 1);
     mutex.available = false;
     assert(busy._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);
-    assert(!busy._sourceValid() && !mutex.held);
+    assert(busy._sourceValid() && !mutex.held);
   }
   assert(SdAttachmentResponse::activeTransfers() == 1);
   assert(deferredTask().function != nullptr);

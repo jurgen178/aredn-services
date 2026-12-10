@@ -485,6 +485,36 @@ async function main() {
   assert.equal(run('selectedAttachments[0].dataUploaded'), true);
   overrideFetch = null;
 
+  run(`selectedAttachments = [{
+    id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', name: 'busy.txt',
+    file: new Blob(['abc']), preview: null, image: false
+  }]`);
+  let busyAttempts = 0;
+  overrideFetch = async () => ++busyAttempts === 1
+    ? { ok: false, status: 503, json: async () => ({ error: 'upload_busy' }) }
+    : { ok: true, status: 201, json: async () => ({ uploaded: true }) };
+  const busyUpload = run('uploadAttachments()');
+  await new Promise(setImmediate);
+  assert.equal(busyAttempts, 1);
+  assert.equal(timers.length, 1, 'a busy response schedules a retry');
+  timers.shift()();
+  await busyUpload;
+  assert.equal(busyAttempts, 2, 'the upload retries after transient SD contention');
+  assert.equal(run('selectedAttachments[0].dataUploaded'), true);
+  run('selectedAttachments[0].dataUploaded = false');
+  overrideFetch = async () => ({
+    ok: false, status: 503, json: async () => ({ error: 'upload_busy' })
+  });
+  const exhaustedBusyUpload = run('uploadAttachments()');
+  for (let retry = 0; retry < 8; retry++) {
+    await new Promise(setImmediate);
+    assert.equal(timers.length, 1);
+    timers.shift()();
+  }
+  await assert.rejects(exhaustedBusyUpload, /Upload failed: upload_busy/,
+    'busy retries stop after a bounded wait');
+  overrideFetch = null;
+
   run('selectedAttachments = []');
   decodeFailure = true;
   confirmResize = true;

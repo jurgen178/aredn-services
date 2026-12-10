@@ -55,20 +55,19 @@ public:
     // Let brief SD operations finish without restarting a large transfer.
     if (xSemaphoreTake(reader_->mutex, pdMS_TO_TICKS(50)) != pdTRUE)
     {
-      // Some webserver versions cannot safely retry before sending the headers.
-      Serial.println("SD attachment transfer interrupted: SD mutex busy");
-      failed_ = true;
+      // RESPONSE_TRY_AGAIN leaves the response open for the next async callback.
       return RESPONSE_TRY_AGAIN;
     }
     const size_t bytesRead = reader_->file.read(buffer, length);
     if (bytesRead == 0)
     {
+      xSemaphoreGive(reader_->mutex);
+      if (++readFailures_ <= MAX_READ_RETRIES) return RESPONSE_TRY_AGAIN;
       Serial.println("Could not read SD attachment during transfer");
       failed_ = true;
-      closeReader(reader_);
-      reader_ = nullptr;
       return RESPONSE_TRY_AGAIN;
     }
+    readFailures_ = 0;
     offset_ += bytesRead;
     if (offset_ == _contentLength)
     {
@@ -80,6 +79,8 @@ public:
   }
 
 private:
+  static constexpr uint8_t MAX_READ_RETRIES = 3;
+
   struct Reader
   {
     File file;
@@ -114,5 +115,6 @@ private:
 
   Reader* reader_;
   size_t offset_ = 0;
+  uint8_t readFailures_ = 0;
   bool failed_ = false;
 };
