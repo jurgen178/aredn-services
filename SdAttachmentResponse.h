@@ -23,7 +23,8 @@ public:
   size_t _fillBuffer(uint8_t* buffer, size_t length) override
   {
     if (length == 0) return 0;
-    if (xSemaphoreTake(mutex_, 0) != pdTRUE)
+    // Let brief SD operations finish without restarting a large transfer.
+    if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(50)) != pdTRUE)
     {
       // Some webserver versions cannot safely retry before sending the headers.
       failed_ = true;

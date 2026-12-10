@@ -381,12 +381,29 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     .attachment-item span { flex: 1 1 130px; overflow-wrap: anywhere; }
     .attachment-item button { min-height: 34px; padding: 0 10px; }
     .attachment-image { display: inline-flex; flex-direction: column; align-items: flex-start; max-width: 100%; vertical-align: middle; }
-    .attachment-preview { display: inline-block; max-width: 180px; padding: 0; background: transparent; }
+    .attachment-preview { position: relative; display: inline-block; max-width: 180px; padding: 0; background: transparent; }
     .attachment-preview img { display: block; max-width: 100%; max-height: 150px; }
     .attachment-preview.expanded { max-width: 100%; }
     .attachment-preview.expanded img { max-height: none; }
     .attachment-preview.loading { cursor: progress; }
     .attachment-preview.loading img { opacity: 0.5; }
+    .attachment-preview.loading::after {
+      content: '';
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 30px;
+      height: 30px;
+      margin: -15px 0 0 -15px;
+      border: 3px solid rgb(255 255 255 / 45%);
+      border-top-color: #fff;
+      border-radius: 50%;
+      background: rgb(23 59 51 / 75%);
+      animation: spin 0.8s linear infinite;
+      pointer-events: none;
+    }
+    .attachment-loading-status { color: var(--muted); font-size: 0.85em; }
+    .attachment-loading-status:not(:empty) { margin-top: 3px; }
     .attachment-caption { margin-top: 3px; color: var(--muted); font-size: 0.85em; }
     .attachment-unavailable { color: #8a8f98; font-style: italic; }
 
@@ -801,6 +818,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     let attachmentRenderGeneration = 0;
     const attachmentDownloads = new Map();
     const expandedAttachments = new Set();
+    const loadingAttachments = new Map();
     const invalidAttachmentImages = new Set();
     const MAX_ATTACHMENT_SIZE = 6000000;
     const MAX_ATTACHMENTS = 4;
@@ -1437,7 +1455,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           const sizeInfo = imageState.attachmentSizes.get(attachment[3]);
           const key = attachment[1]
             ? `${imageState.messageId}:${imageState.index++}:${attachment[3]}` : '';
-          const imagePart = expandedAttachments.has(key) ? 'image' : 'preview';
+          const imagePart = expandedAttachments.has(key) && !loadingAttachments.has(key) ? 'image' : 'preview';
           const unavailablePlaceholder = () => {
             const placeholder = document.createElement('span');
             placeholder.className = 'attachment-unavailable';
@@ -1459,73 +1477,120 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             container.className = 'attachment-image';
             const button = document.createElement('button');
             button.type = 'button';
-            const image = document.createElement('img');
+            let image = document.createElement('img');
+            const loadingStatus = document.createElement('span');
+            loadingStatus.className = 'attachment-loading-status';
+            loadingStatus.setAttribute('role', 'status');
             image.loading = 'lazy';
             let expanded = expandedAttachments.has(key);
-            let request = 0;
             const generation = attachmentRenderGeneration;
-            function updateImage() {
-              button.className = expanded ? 'attachment-preview expanded' : 'attachment-preview';
+            function updateImage(keepSource = false) {
+              const showingOriginal = expanded && !loadingAttachments.has(key);
+              button.className = showingOriginal ? 'attachment-preview expanded' : 'attachment-preview';
               button.title = `${expanded ? 'Collapse' : 'Expand'} ${label}`;
-              button.setAttribute('aria-expanded', String(expanded));
+              button.setAttribute('aria-expanded', String(showingOriginal));
               image.alt = label;
-              image.src = attachmentUrl(attachment[3], expanded ? 'image' : 'preview',
-                                        expanded ? label : previewFilename(label));
+              if (!keepSource) {
+                image.src = attachmentUrl(attachment[3], showingOriginal ? 'image' : 'preview',
+                                          showingOriginal ? label : previewFilename(label));
+              }
             }
-            image.addEventListener('error', attachmentImageRetry(
-              image, () => generation === attachmentRenderGeneration,
-              reason => {
-                if (reason === 'invalid') {
-                  const part = image.src.includes('preview=1') ? 'preview' : 'image';
-                  invalidAttachmentImages.add(`${attachment[3]}:${part}`);
-                }
-                request++;
-                container.replaceWith(unavailablePlaceholder());
-              },
-              () => { image.alt = `Could not load ${label}; retrying...`; }));
-            image.addEventListener('load', () => { image.alt = label; });
+            function watchVisibleImage(visibleImage) {
+              visibleImage.addEventListener('error', attachmentImageRetry(
+                visibleImage, () => generation === attachmentRenderGeneration && image === visibleImage,
+                reason => {
+                  if (reason === 'invalid') {
+                    const part = visibleImage.src.includes('preview=1') ? 'preview' : 'image';
+                    invalidAttachmentImages.add(`${attachment[3]}:${part}`);
+                  }
+                  container.replaceWith(unavailablePlaceholder());
+                },
+                () => { visibleImage.alt = `Could not load ${label}; retrying...`; }));
+              visibleImage.addEventListener('load', () => { visibleImage.alt = label; });
+            }
+            watchVisibleImage(image);
             updateImage();
             button.append(image);
+            function loadOriginal() {
+              // Keep the preview visible, dimmed, until the original has fully arrived;
+              // switching sources earlier shows a half-loaded image on slow mesh links.
+              let state = loadingAttachments.get(key);
+              const start = !state;
+              if (start) {
+                state = { image: new Image(), waiting: false, view: null };
+                loadingAttachments.set(key, state);
+              }
+              button.classList.add('loading');
+              button.setAttribute('aria-busy', 'true');
+              const showWaiting = () => {
+                button.title = `Waiting to load ${label}`;
+                loadingStatus.textContent = 'Waiting to load image; retrying...';
+              };
+              state.view = {
+                finish() {
+                  image = state.image;
+                  watchVisibleImage(image);
+                  button.replaceChildren(image);
+                  button.removeAttribute('aria-busy');
+                  loadingStatus.textContent = '';
+                  updateImage(true);
+                },
+                unavailable() {
+                  expanded = false;
+                  button.classList.remove('loading');
+                  button.removeAttribute('aria-busy');
+                  button.title = `Original ${label} unavailable`;
+                  loadingStatus.textContent = `Original ${label} unavailable`;
+                },
+                waiting: showWaiting
+              };
+              if (state.waiting) showWaiting();
+              else {
+                button.title = `Cancel loading ${label}`;
+                loadingStatus.textContent = 'Loading image...';
+              }
+              if (start) {
+                state.image.addEventListener('load', () => {
+                  if (loadingAttachments.get(key) !== state) return;
+                  loadingAttachments.delete(key);
+                  if (state.view) state.view.finish();
+                });
+                state.image.addEventListener('error', attachmentImageRetry(
+                  state.image, () => loadingAttachments.get(key) === state,
+                  reason => {
+                    if (reason === 'invalid') invalidAttachmentImages.add(`${attachment[3]}:image`);
+                    expandedAttachments.delete(key);
+                    loadingAttachments.delete(key);
+                    if (state.view) state.view.unavailable();
+                  },
+                  () => {
+                    state.waiting = true;
+                    if (state.view) state.view.waiting();
+                  }));
+                state.image.src = attachmentUrl(attachment[3], 'image', label);
+              }
+            }
             button.addEventListener('click', () => {
-              const current = ++request;
               expanded = !expanded;
               if (expanded && invalidAttachmentImages.has(`${attachment[3]}:image`)) {
                 expanded = false;
                 button.title = `Original ${label} unavailable`;
+                loadingStatus.textContent = `Original ${label} unavailable`;
                 return;
               }
-              if (expanded) expandedAttachments.add(key);
-              else expandedAttachments.delete(key);
-              if (!expanded) {
-                button.classList.remove('loading');
-                updateImage();
-                return;
-              }
-              // Keep the preview visible, dimmed, until the original has fully arrived;
-              // switching sources earlier shows a half-loaded image on slow mesh links.
-              button.classList.add('loading');
-              button.setAttribute('aria-busy', 'true');
-              const full = new Image();
-              const finish = () => {
-                if (current !== request || generation !== attachmentRenderGeneration) return;
+              if (expanded) {
+                expandedAttachments.add(key);
+                loadOriginal();
+              } else {
+                expandedAttachments.delete(key);
+                loadingAttachments.delete(key);
                 button.classList.remove('loading');
                 button.removeAttribute('aria-busy');
+                loadingStatus.textContent = '';
                 updateImage();
-              };
-              full.addEventListener('load', finish);
-              full.addEventListener('error', attachmentImageRetry(
-                full, () => current === request && generation === attachmentRenderGeneration,
-                reason => {
-                  if (reason === 'invalid') invalidAttachmentImages.add(`${attachment[3]}:image`);
-                  expanded = false;
-                  expandedAttachments.delete(key);
-                  button.classList.remove('loading');
-                  button.removeAttribute('aria-busy');
-                  button.title = `Original ${label} unavailable`;
-                },
-                () => { button.title = `Waiting to load ${label}`; }));
-              full.src = attachmentUrl(attachment[3], 'image', label);
+              }
             });
+            if (loadingAttachments.has(key)) loadOriginal();
             container.append(button);
             if (sizeInfo !== undefined) {
               const sizes = [];
@@ -1540,6 +1605,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
                 container.append(caption);
               }
             }
+            container.append(loadingStatus);
             parent.append(container);
           } else {
             const link = document.createElement('a');
@@ -1640,6 +1706,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
 
     function renderMessages(messages) {
       attachmentRenderGeneration++;
+      for (const state of loadingAttachments.values()) state.view = null;
       for (const state of attachmentDownloads.values()) state.links.clear();
       messageList.replaceChildren();
       emptyState.hidden = messages.length !== 0;

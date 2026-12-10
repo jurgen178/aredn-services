@@ -70,6 +70,12 @@ int main()
   assert(response._fillBuffer(block, sizeof(block)) == 2);
   assert(!mutex.held && block[0] == 1 && block[1] == 2);
   assert(response._fillBuffer(block, sizeof(block)) == 1 && block[0] == 3);
+  SdAttachmentResponse brieflyBusy("application/octet-stream", 3, dataPath, &mutex);
+  mutex.available = false;
+  mutex.availableAfterWait = true;
+  assert(brieflyBusy._fillBuffer(block, sizeof(block)) == 2);
+  assert(brieflyBusy._sourceValid() && block[0] == 1 && block[1] == 2);
+  mutex.availableAfterWait = false;
   SdAttachmentResponse busyResponse("application/octet-stream", 3, dataPath, &mutex);
   mutex.available = false;
   assert(busyResponse._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);

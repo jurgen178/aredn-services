@@ -10,13 +10,13 @@ assert.ok(startup > 0, 'board startup exists');
 const script = fullScript.slice(0, startup);
 
 function makeElement(tag) {
-  return {
+  const element = {
     tag, children: [], handlers: {}, value: '', hidden: false, disabled: false,
     _src: '', srcWrites: 0,
     get src() { return this._src; },
     set src(value) { this._src = value; this.srcWrites++; },
     textContent: '', files: [], selectionStart: 0, selectionEnd: 0,
-    classList: { toggle() {}, add() {}, remove() {} },
+    className: '',
     append(...children) { this.children.push(...children); },
     replaceWith(node) { this.replacement = node; },
     replaceChildren(...children) { this.children = children; },
@@ -39,6 +39,12 @@ function makeElement(tag) {
     getContext() { return { fillRect() {}, drawImage() {} }; },
     toBlob(callback) { callback(new Blob(['jpeg'], { type: 'image/jpeg' })); }
   };
+  element.classList = {
+    add(name) { element.className = [...new Set(`${element.className} ${name}`.trim().split(/\s+/))].join(' '); },
+    remove(name) { element.className = element.className.split(/\s+/).filter(item => item !== name).join(' '); },
+    toggle() {}
+  };
+  return element;
 }
 
 async function main() {
@@ -118,9 +124,13 @@ async function main() {
     'photo-preview.jpg');
   assert.equal(fragment.children[0].children.length, 1, 'images do not have a separate download link');
   assert.equal(button['aria-expanded'], 'false');
+  const loadingStatus = fragment.children[0].children[0].children[1];
+  assert.equal(loadingStatus.role, 'status');
   button.handlers.click();
   assert.match(button.children[0].src, /preview=1/, 'preview stays until the original is loaded');
   assert.equal(button['aria-busy'], 'true');
+  assert.match(button.className, /\bloading\b/);
+  assert.equal(loadingStatus.textContent, 'Loading image...');
   assert.match(loaders[0].src, /image=1/);
   assert.equal(new URL(loaders[0].src, 'http://localhost').searchParams.get('name'), 'photo');
   loaders[0].handlers.load();
@@ -128,6 +138,9 @@ async function main() {
   assert.equal(new URL(button.children[0].src, 'http://localhost').searchParams.get('name'), 'photo');
   assert.equal(button['aria-expanded'], 'true');
   assert.match(button.className, /expanded/);
+  assert.doesNotMatch(button.className, /\bloading\b/);
+  assert.equal(button['aria-busy'], undefined);
+  assert.equal(loadingStatus.textContent, '');
   const refreshed = run(`renderMarkdown("![photo](attachment:${id})", 1)`).children[0].children[0].children[0];
   assert.match(refreshed.children[0].src, /image=1/, 'expanded image stays open on refresh');
   const otherMessage = run(`renderMarkdown("![photo](attachment:${id})", 2)`).children[0].children[0].children[0];
@@ -210,14 +223,17 @@ async function main() {
   assert.equal(new URL(unicodeImage.children[0].src, 'http://localhost').searchParams.get('name'),
     'München & See.png');
 
-  const expanding = run(`renderMarkdown("![retry](attachment:${id})", 11)`)
-    .children[0].children[0].children[0];
+  const expandingContainer = run(`renderMarkdown("![retry](attachment:${id})", 11)`)
+    .children[0].children[0];
+  const expanding = expandingContainer.children[0];
   expanding.handlers.click();
   const fullImage = loaders[2];
   overrideFetch = async () => ({ status: 503, text: async () => 'SD storage busy' });
   const fullWrites = fullImage.srcWrites;
   await fullImage.handlers.error();
   assert.equal(expanding['aria-busy'], 'true');
+  assert.match(expanding.className, /\bloading\b/);
+  assert.equal(expandingContainer.children[1].textContent, 'Waiting to load image; retrying...');
   assert.match(expanding.children[0].src, /preview=1/, 'preview remains during a retry');
   timers.shift()();
   assert.equal(fullImage.srcWrites, fullWrites + 1);
@@ -225,8 +241,9 @@ async function main() {
   assert.equal(expanding['aria-expanded'], 'true');
   assert.match(expanding.children[0].src, /image=1/);
 
-  const cancelled = run(`renderMarkdown("![cancel](attachment:${id})", 12)`)
-    .children[0].children[0].children[0];
+  const cancelledContainer = run(`renderMarkdown("![cancel](attachment:${id})", 12)`)
+    .children[0].children[0];
+  const cancelled = cancelledContainer.children[0];
   cancelled.handlers.click();
   const cancelledLoader = loaders[3];
   await cancelledLoader.handlers.error();
@@ -234,6 +251,59 @@ async function main() {
   cancelled.handlers.click();
   timers.shift()();
   assert.equal(cancelledLoader.srcWrites, cancelledWrites, 'collapse cancels the original retry');
+  assert.equal(cancelled['aria-busy'], undefined);
+  assert.doesNotMatch(cancelled.className, /\bloading\b/);
+  assert.equal(cancelledContainer.children[1].textContent, '');
+  cancelledLoader.handlers.load();
+  assert.match(cancelled.children[0].src, /preview=1/, 'a late load does not reopen a cancelled image');
+
+  const unavailableContainer = run(`renderMarkdown("![missing](attachment:${id})", 14)`)
+    .children[0].children[0];
+  const unavailableButton = unavailableContainer.children[0];
+  unavailableButton.handlers.click();
+  overrideFetch = async () => ({ status: 404 });
+  await loaders.at(-1).handlers.error();
+  assert.equal(unavailableButton['aria-busy'], undefined);
+  assert.doesNotMatch(unavailableButton.className, /\bloading\b/);
+  assert.equal(unavailableContainer.children[1].textContent, 'Original missing unavailable');
+
+  const message = `[{ i: 18, t: 0, u: 'N0CALL', m: '![refresh](attachment:${id})', p: 'green',
+    a: [{ id: '${id}', size: 2000000, previewSize: 256 }] }]`;
+  run(`renderMessages(${message})`);
+  const firstContainer = element('messageList').children[0].children[1].children[0].children[0].children[0];
+  firstContainer.children[0].handlers.click();
+  const oldLoader = loaders.at(-1);
+  const loaderCount = loaders.length;
+  run(`renderMessages(${message})`);
+  const newContainer = element('messageList').children[0].children[1].children[0].children[0].children[0];
+  const newButton = newContainer.children[0];
+  assert.match(newButton.children[0].src, /preview=1/, 'refresh keeps the preview during loading');
+  assert.match(newButton.className, /\bloading\b/);
+  assert.equal(newContainer.children[2].textContent, 'Loading image...');
+  assert.equal(loaders.length, loaderCount, 'refresh keeps the original download');
+  run(`renderMessages(${message})`);
+  oldLoader.handlers.load();
+  const latestContainer = element('messageList').children[0].children[1].children[0].children[0].children[0];
+  assert.equal(latestContainer.children[0].children[0], oldLoader,
+    'the downloaded image itself is displayed without another request');
+  assert.equal(oldLoader.srcWrites, 1);
+  assert.equal(latestContainer.children[2].textContent, '');
+
+  const retryMessage = `[{ i: 19, t: 0, u: 'N0CALL', m: '![slow](attachment:${id})', p: 'green' }]`;
+  run(`renderMessages(${retryMessage})`);
+  const retryContainer = element('messageList').children[0].children[1].children[0].children[0].children[0];
+  retryContainer.children[0].handlers.click();
+  const retryLoader = loaders.at(-1);
+  overrideFetch = async () => ({ status: 503, text: async () => 'SD storage busy' });
+  await retryLoader.handlers.error();
+  run(`renderMessages(${retryMessage})`);
+  const updatedRetry = element('messageList').children[0].children[1].children[0].children[0].children[0];
+  assert.equal(loaders.at(-1), retryLoader, 'refresh keeps the retry in progress');
+  assert.equal(updatedRetry.children[1].textContent, 'Waiting to load image; retrying...');
+  updatedRetry.children[0].handlers.click();
+  timers.shift()();
+  assert.equal(retryLoader.srcWrites, 1, 'cancelling after refresh stops the pending retry');
+  assert.equal(updatedRetry.children[1].textContent, '');
 
   const bitmapDecoder = context.createImageBitmap;
   context.createImageBitmap = undefined;
