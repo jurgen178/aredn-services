@@ -16,7 +16,6 @@ An experimental lightweight local web server for the **AREDN (Amateur Radio Emer
 * All service pages synchronize the device clock from the visiting browser; the message board also periodically corrects clock drift.
 * The camera snapshot is fetched once every 30 seconds by a background task, independently of the number of viewers.
 * Radio Tools provides browser-side Maidenhead locator and radio link-budget calculators without additional ESP32 processing.
-* Mesh Invaders is a browser-based arcade game with a shared persistent highscore table.
 
 ## System Requirements
 
@@ -268,7 +267,7 @@ Attachment tests can run without a card: `node --test test\board-attachments-tes
 To exercise the live board's SD workflow, run `.\test\board-attachment-workflow-test.ps1`. It prompts for the admin password without echoing or saving it, keeps it in memory only until cleanup, uses a board image larger than 2.5 MB, creates 12 temporary image posts by default, adds and removes images through the admin API, verifies stored bytes, and removes only messages and attachments created by that test run. The image posts alternate between two test users. In only the first two uploads, one other user posts a short message while a separate reader fetches the message list; this bounds contention to three active requests (upload, post, read), then waits/retries on a busy response. All other operations run sequentially to keep the workload suitable for the ESP32. If the board restarts during the test, it retries the admin login before cleanup. Use `-BaseUri` or `-PostCount` to adjust the target and the number of posts. Run with `-PreflightOnly` to check board readiness and find a suitable image without changing the board.
 
 ## Articles & Write-ups
-Check out my upcoming blog articles for detailed tutorials and step-by-step guides (working drafts):
+Check out my blog articles for detailed tutorials and step-by-step guides:
 
 - [AREDN Server for ESP32](https://bitfabrik.io/blog/index.php?id=298)
 

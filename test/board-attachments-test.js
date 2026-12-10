@@ -111,6 +111,35 @@ async function main() {
   mounted = true;
   await run('refreshAttachmentAvailability()');
   assert.equal(element('attachmentControls').hidden, false);
+  assert.equal(element('emptyState').textContent, 'Loading messages...',
+    'the page does not claim the board is empty before its first successful read');
+
+  let boardReadAttempts = 0;
+  overrideFetch = async url => {
+    if (!url.includes('/messages?')) throw new Error(`unexpected request: ${url}`);
+    if (++boardReadAttempts === 1)
+      return { ok: false, status: 503, json: async () => ({ error: 'board_busy' }) };
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        r: 1, b: 'test-boot', f: false, v: true, s: 'client', e: 1796939062,
+        p: [], h: false, c: 0, u: 0, z: 100
+      })
+    };
+  };
+  const pendingBoardRead = run('refreshMessages("full")');
+  await new Promise(setImmediate);
+  assert.equal(boardReadAttempts, 1);
+  assert.match(element('feedInfo').textContent, /board is busy; waiting/i);
+  assert.match(element('emptyState').textContent, /board is busy; waiting/i);
+  assert.doesNotMatch(element('emptyState').textContent, /no messages yet/i);
+  assert.equal(timers.length, 1, 'a busy first board read remains pending for retry');
+  timers.pop()();
+  await pendingBoardRead;
+  assert.equal(boardReadAttempts, 2);
+  assert.equal(element('emptyState').textContent, 'No messages yet. Post the first one.',
+    'the empty message appears only after a successful response confirms zero messages');
+  overrideFetch = null;
 
   const input = element('attachmentFiles');
   input.files = [{ name: 'photo.png', type: 'image/png', size: 2 * 1024 * 1024 }];
@@ -483,6 +512,90 @@ async function main() {
   await assert.rejects(run('uploadAttachments()'), /Upload status unknown/);
   await run('uploadAttachments()');
   assert.equal(run('selectedAttachments[0].dataUploaded'), true);
+
+  run(`selectedAttachments = [{
+    id: 'cccccccccccccccccccccccccccccccc', name: 'busy-status.txt',
+    file: new Blob(['abc']), preview: null, image: false,
+    dataUploaded: false, dataUploadedUncertain: true
+  }]`);
+  let busyStatusAttempts = 0;
+  overrideFetch = async url => {
+    if (url.includes('/upload?')) return { ok: false, status: 409 };
+    if (url.includes('/staged?')) {
+      if (++busyStatusAttempts === 1)
+        return { ok: false, status: 503, json: async () => ({ error: 'board_busy' }) };
+      return { ok: true, status: 200, json: async () => ({ size: 3 }) };
+    }
+    throw new Error(`unexpected request: ${url}`);
+  };
+  const pendingBusyStatusCheck = run('uploadAttachments()');
+  await new Promise(setImmediate);
+  assert.equal(busyStatusAttempts, 1);
+  assert.equal(timers.length, 1, 'a busy staged-status response schedules a retry');
+  timers.pop()();
+  await pendingBusyStatusCheck;
+  assert.equal(busyStatusAttempts, 2, 'the staged-status request retries after contention');
+  assert.equal(run('selectedAttachments[0].dataUploaded'), true);
+  assert.equal(run('selectedAttachments[0].dataUploadedUncertain'), false);
+
+  run('selectedAttachments[0].dataUploaded = false; ' +
+      'selectedAttachments[0].dataUploadedUncertain = true');
+  let exhaustedStatusAttempts = 0;
+  overrideFetch = async url => {
+    if (url.includes('/upload?')) return { ok: false, status: 409 };
+    if (url.includes('/staged?')) {
+      exhaustedStatusAttempts++;
+      return { ok: false, status: 503, json: async () => ({ error: 'board_busy' }) };
+    }
+    throw new Error(`unexpected request: ${url}`);
+  };
+  const pendingExhaustedStatusCheck = run('uploadAttachments()');
+  for (let retry = 0; retry < 8; retry++) {
+    await new Promise(setImmediate);
+    assert.equal(timers.length, 1, 'staged status continues waiting while the card is busy');
+    timers.pop()();
+  }
+  await assert.rejects(pendingExhaustedStatusCheck, /SD storage is still busy/,
+    'a busy status probe reports contention only after its retries');
+  assert.equal(exhaustedStatusAttempts, 9);
+
+  run(`selectedAttachments = [{
+    id: 'dddddddddddddddddddddddddddddddd', name: 'remove.txt',
+    file: new Blob(['abc']), preview: null, image: false, dataUploaded: true
+  }]`);
+  run('renderAttachmentSelection()');
+  let busyDeleteAttempts = 0;
+  overrideFetch = async () => {
+    if (++busyDeleteAttempts === 1)
+      return { ok: false, status: 503, json: async () => ({ error: 'board_busy' }) };
+    return { ok: true, status: 200 };
+  };
+  const pendingBusyDelete = element('attachmentList').children[0].children[1].handlers.click();
+  await new Promise(setImmediate);
+  assert.equal(busyDeleteAttempts, 1);
+  assert.equal(timers.length, 1, 'a busy staged-delete response schedules a retry');
+  timers.pop()();
+  await pendingBusyDelete;
+  assert.equal(busyDeleteAttempts, 2, 'the staged delete retries after contention');
+
+  let exhaustedDeleteAttempts = 0;
+  overrideFetch = async () => {
+    exhaustedDeleteAttempts++;
+    return { ok: false, status: 503, json: async () => ({ error: 'board_busy' }) };
+  };
+  const pendingExhaustedDelete = run(`discardStagedAttachments([{
+    id: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', dataUploaded: true
+  }])`);
+  for (let retry = 0; retry < 8; retry++) {
+    await new Promise(setImmediate);
+    assert.equal(timers.length, 1, 'staged cleanup keeps waiting while the card is busy');
+    timers.pop()();
+  }
+  await pendingExhaustedDelete;
+  assert.equal(exhaustedDeleteAttempts, 9);
+  assert.match(element('adminStatus').textContent, /cleaned up on restart/,
+    'cleanup reports failure only after busy retries are exhausted');
+
   overrideFetch = null;
 
   run(`selectedAttachments = [{

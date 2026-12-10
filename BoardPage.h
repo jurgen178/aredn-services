@@ -693,7 +693,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       </form>
       <div id="messageList" class="message-list" aria-live="polite"></div>
       <button id="loadMoreButton" class="board-action-button" type="button" hidden>Load more</button>
-      <p id="emptyState" class="empty-state" hidden>No messages yet. Post the first one.</p>
+      <p id="emptyState" class="empty-state" hidden>Loading messages...</p>
     </section>
 
     <section class="admin-panel" aria-labelledby="adminTitle">
@@ -785,6 +785,9 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     let clockEpochMs = 0;
     let clockReceivedAt = 0;
     let loadedMessages = [];
+    let boardMessagesLoaded = false;
+    let boardReadBusy = false;
+    let boardMessageCount = null;
     let latestMessageId = 0;
     let oldestMessageId = 0;
     let moreMessagesAvailable = false;
@@ -807,6 +810,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     const invalidAttachmentImages = new Set();
     const MAX_ATTACHMENT_SIZE = 6000000;
     const MAX_ATTACHMENTS = 4;
+    const ATTACHMENT_BUSY_RETRY_DELAYS = [250, 500, 1000, 2000, 4000, 4000, 4000, 4000];
     let editDialogResolve = null;
     const POLL_INTERVAL_MS = 30000;
     const POLL_JITTER_MS = 3000;
@@ -1017,6 +1021,27 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         (name ? `&name=${encodeURIComponent(name)}` : '');
     }
 
+    async function fetchStagedAttachment(id, options) {
+      const { part, ...fetchOptions } = options;
+      for (let retry = 0; ; retry++) {
+        const response = await fetch(`${API_BASE}/attachments/staged?id=${id}` +
+          (part ? `&part=${part}` : ''), fetchOptions);
+        if (response.status !== 503) return { response, busy: false };
+        const detail = await response.json().catch(() => ({}));
+        if (detail.error !== 'board_busy') return { response, busy: false };
+        if (retry >= ATTACHMENT_BUSY_RETRY_DELAYS.length) return { response, busy: true };
+        await new Promise(resolve =>
+          window.setTimeout(resolve, ATTACHMENT_BUSY_RETRY_DELAYS[retry]));
+      }
+    }
+
+    async function deleteStagedAttachment(id) {
+      const { response, busy } = await fetchStagedAttachment(id, { method: 'DELETE' });
+      if (!response.ok) {
+        throw new Error(busy ? 'SD storage is still busy' : 'Could not discard staged attachment');
+      }
+    }
+
     function formatAttachmentSize(bytes) {
       if (!Number.isSafeInteger(bytes) || bytes < 0) return null;
       if (bytes < 1000) return `${bytes} B`;
@@ -1066,9 +1091,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           if (attachment.dataUploaded || attachment.previewUploaded ||
               attachment.dataUploadedUncertain || attachment.previewUploadedUncertain) {
             try {
-              const response = await fetch(`${API_BASE}/attachments/staged?id=${attachment.id}`,
-                { method: 'DELETE' });
-              if (!response.ok) throw new Error('Could not discard staged attachment');
+              await deleteStagedAttachment(attachment.id);
             } catch (error) {
               setFormStatus('Could not remove the temporary attachment; it will be cleaned up on restart.', true);
             }
@@ -1156,7 +1179,6 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     });
 
     async function uploadAttachments(attachments = selectedAttachments, progress = setFormStatus) {
-      const busyRetryDelays = [250, 500, 1000, 2000, 4000, 4000, 4000, 4000];
       for (const attachment of attachments) {
         for (const part of ['data', 'preview']) {
           const blob = part === 'data' ? attachment.file : attachment.preview;
@@ -1175,20 +1197,24 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             }
             if (response.ok) break;
             if (response.status === 409 && attachment[`${flag}Uncertain`]) {
-              const check = await fetch(`${API_BASE}/attachments/staged?id=${attachment.id}&part=${part}`,
-                { cache: 'no-store' });
+              const { response: check, busy } = await fetchStagedAttachment(
+                attachment.id, { method: 'GET', part, cache: 'no-store' });
               if (check.ok && (await check.json()).size === blob.size) {
                 attachment[flag] = true;
                 attachment[`${flag}Uncertain`] = false;
                 break;
               }
+              if (busy) {
+                throw new Error('SD storage is still busy. Retry to check the stored file.');
+              }
             }
             const detail = await response.json().catch(() => ({}));
-            if (detail.error !== 'upload_busy' || retry >= busyRetryDelays.length) {
+            if (detail.error !== 'upload_busy' || retry >= ATTACHMENT_BUSY_RETRY_DELAYS.length) {
               throw new Error(`Upload failed: ${detail.error || response.status}`);
             }
             progress(`SD storage is busy; retrying ${attachment.name}...`);
-            await new Promise(resolve => window.setTimeout(resolve, busyRetryDelays[retry]));
+            await new Promise(resolve =>
+              window.setTimeout(resolve, ATTACHMENT_BUSY_RETRY_DELAYS[retry]));
           }
           if (attachment[flag]) continue;
           attachment[flag] = true;
@@ -1701,7 +1727,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       for (const state of loadingAttachments.values()) state.view = null;
       for (const state of attachmentDownloads.values()) state.links.clear();
       messageList.replaceChildren();
-      emptyState.hidden = messages.length !== 0;
+      updateEmptyState(messages);
 
       for (const message of messages) {
         const article = document.createElement('article');
@@ -1746,6 +1772,20 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           article.append(actions);
         }
         messageList.append(article);
+      }
+    }
+
+    function updateEmptyState(messages) {
+      emptyState.hidden = messages.length !== 0;
+      if (emptyState.hidden) return;
+      if (boardReadBusy) {
+        emptyState.textContent = 'The board is busy; waiting for messages...';
+      } else if (!boardMessagesLoaded) {
+        emptyState.textContent = 'Loading messages...';
+      } else if (boardMessageCount === 0) {
+        emptyState.textContent = 'No messages yet. Post the first one.';
+      } else {
+        emptyState.textContent = 'No messages match the current filters.';
       }
     }
 
@@ -1847,9 +1887,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         if (!attachment.dataUploaded && !attachment.previewUploaded &&
             !attachment.dataUploadedUncertain && !attachment.previewUploadedUncertain) continue;
         try {
-          const response = await fetch(`${API_BASE}/attachments/staged?id=${attachment.id}`,
-            { method: 'DELETE' });
-          if (!response.ok) throw new Error('Discard failed');
+          await deleteStagedAttachment(attachment.id);
           attachment.dataUploaded = false;
           attachment.previewUploaded = false;
           attachment.dataUploadedUncertain = false;
@@ -2038,12 +2076,20 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             (searchActive ? `&search=${encodeURIComponent(searchTerm)}` : '') + priorityQuery;
         }
         endpoint += revisionQuery;
-        const response = await fetchBoardReadWhenAvailable(endpoint);
+        const response = await fetchBoardReadWhenAvailable(endpoint, () => {
+          if (requestGeneration !== viewGeneration) return;
+          boardReadBusy = true;
+          feedInfo.textContent = 'The board is busy; waiting for messages...';
+          updateEmptyState(loadedMessages);
+        });
         if (!response.ok) throw new Error('Board unavailable');
         const data = await response.json();
         if (requestGeneration !== viewGeneration) {
           return;
         }
+        boardReadBusy = false;
+        boardMessagesLoaded = true;
+        boardMessageCount = data.c;
         const revisionChanged = boardRevision !== null &&
           (data.r !== boardRevision || data.b !== boardBootId);
         if (revisionChanged) invalidAttachmentImages.clear();
@@ -2078,8 +2124,10 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           setFormStatus('Your message is now on the board.');
         }
       } catch (error) {
+        boardReadBusy = false;
         setNetworkState(false);
         feedInfo.textContent = 'Could not load messages.';
+        if (!boardMessagesLoaded) updateEmptyState(loadedMessages);
       } finally {
         const followUpRequested = refreshRequested;
         const followUpMode = requestedRefreshMode;
