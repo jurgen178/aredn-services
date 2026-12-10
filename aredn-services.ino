@@ -20,6 +20,7 @@
 #include "CameraSetupPage.h"
 #include "FfatMessageBoard.h"
 #include "SdAttachmentStorage.h"
+#include "SdAttachmentResponse.h"
 #include "AttachmentFilename.h"
 #include "AttachmentPromotion.h"
 #include "AttachmentRetry.h"
@@ -416,7 +417,7 @@ void drawBoardDisplay()
     }
     drawDisplayLine(4, "WiFi: ", metrics);
     snprintf(metrics, sizeof(metrics), "%lu KB",
-             static_cast<unsigned long>(ESP.getFreeHeap() / 1024));
+             static_cast<unsigned long>(ESP.getFreeHeap() / 1000));
     drawDisplayLine(5, "Heap: ", metrics);
     const uint32_t storageTotal = messageBoard.totalBytes();
     const uint32_t storageUsed = messageBoard.usedBytes();
@@ -516,7 +517,7 @@ void drawBoardDisplay()
       const SdAttachmentStorage::Stats& stats = sdAttachmentStorage.stats();
       char value[22];
       drawDisplayLine(1, "State: ", "Ready");
-      SdAttachmentStorage::formatBytes(value, sizeof(value), stats.freeBytes);
+      SdAttachmentStorage::formatFreeBytes(value, sizeof(value), stats.freeBytes, stats.cardBytes);
       drawDisplayLine(2, "Free: ", value);
       SdAttachmentStorage::formatBytes(value, sizeof(value), stats.cardBytes);
       drawDisplayLine(3, "Card: ", value);
@@ -600,9 +601,9 @@ void drawBoardDisplay()
       if(fetchBytes == 0)
         strlcpy(value, "N/A", sizeof(value));
       else
-        snprintf(value, sizeof(value), "%lu.%lu KiB",
-                static_cast<unsigned long>(fetchBytes / 1024),
-                static_cast<unsigned long>((fetchBytes % 1024) * 10 / 1024));
+        snprintf(value, sizeof(value), "%lu.%lu KB",
+                static_cast<unsigned long>(fetchBytes / 1000),
+                static_cast<unsigned long>((fetchBytes % 1000) / 100));
       drawDisplayLine(7, "Data: ", value);
     }
     else
@@ -1302,11 +1303,18 @@ void abortUnfinishedImport(const ImportUploadState* state)
   }
 }
 
-bool cleanUnusedAttachments()
+bool cleanUnusedAttachments(bool& deferred)
 {
+  deferred = false;
   if (!sdAttachmentStorage.mountedAtStartup() || attachmentCommitMutex == nullptr ||
       xSemaphoreTake(attachmentCommitMutex, portMAX_DELAY) != pdTRUE)
     return false;
+  if (SdAttachmentResponse::activeTransfers() != 0)
+  {
+    deferred = true;
+    xSemaphoreGive(attachmentCommitMutex);
+    return false;
+  }
   if (importUploadActive.load(std::memory_order_acquire) ||
       importJobState.load(std::memory_order_acquire) == ImportJobState::Running)
   {
@@ -1368,8 +1376,16 @@ void attachmentCleanupTask(void*)
 {
   while (attachmentCleanupRequested.exchange(false))
   {
-    if (!cleanUnusedAttachments())
-      Serial.println("SD attachment cleanup could not be completed");
+    bool deferred = false;
+    if (!cleanUnusedAttachments(deferred))
+    {
+      if (deferred)
+      {
+        attachmentCleanupRequested.store(true);
+        vTaskDelay(pdMS_TO_TICKS(500));
+      }
+      else Serial.println("SD attachment cleanup could not be completed");
+    }
   }
   attachmentCleanupRunning.store(false);
   if (attachmentCleanupRequested.load()) requestAttachmentCleanup();
@@ -1489,6 +1505,55 @@ MessageMutationStart startMessageMutation(const MessageMutationJob& job)
   return MessageMutationStart::Unavailable;
 }
 
+void appendAttachmentSizes(AsyncResponseStream& response, const char* text)
+{
+  AttachmentReferences::List attachments;
+  if (!AttachmentReferences::collect(text, attachments) || attachments.count == 0)
+  {
+    return;
+  }
+
+  bool first = true;
+  for (size_t i = 0; i < attachments.count; ++i)
+  {
+    size_t originalSize = 0;
+    size_t previewSize = 0;
+    const bool hasOriginal =
+        sdAttachmentStorage.committedSize(attachments.ids[i], false, originalSize);
+    const bool hasPreview =
+        sdAttachmentStorage.committedSize(attachments.ids[i], true, previewSize);
+    if (!hasOriginal && !hasPreview)
+    {
+      continue;
+    }
+
+    if (first)
+    {
+      response.print(",\"a\":[");
+    }
+    else
+    {
+      response.write(',');
+    }
+    response.print("{\"id\":");
+    appendJsonString(response, attachments.ids[i]);
+    if (hasOriginal)
+    {
+      response.printf(",\"size\":%lu", static_cast<unsigned long>(originalSize));
+    }
+    if (hasPreview)
+    {
+      response.printf(",\"previewSize\":%lu", static_cast<unsigned long>(previewSize));
+    }
+    response.write('}');
+    first = false;
+  }
+  if (!first)
+  {
+    response.write(']');
+  }
+}
+
 void writeMessageItems(AsyncResponseStream& response,
                        File& file,
                        uint32_t& count,
@@ -1499,7 +1564,8 @@ void writeMessageItems(AsyncResponseStream& response,
                        uint32_t afterId = 0,
                        bool* hasMore = nullptr,
                        const String* searchTerm = nullptr,
-                       int priorityFilter = -1)
+                       int priorityFilter = -1,
+                       bool includeAttachmentSizes = false)
 {
   // The ID-sorted index lets incremental polling skip records already seen by the client.
   if (hasMore != nullptr)
@@ -1578,6 +1644,10 @@ void writeMessageItems(AsyncResponseStream& response,
       appendJsonString(response, message.name);
       response.print(",\"m\":");
       appendJsonString(response, message.text);
+      if (includeAttachmentSizes)
+      {
+        appendAttachmentSizes(response, message.text);
+      }
       response.print(",\"p\":");
       appendJsonString(response, messagePriorityName(message.priority));
       response.write('}');
@@ -2837,10 +2907,20 @@ void registerRoutes()
         ? request->getParam("boot")->value()
         : String();
 
+    const bool includeAttachmentSizes =
+        sdAttachmentStorage.mountedAtStartup() && attachmentCommitMutex != nullptr;
+    if (includeAttachmentSizes &&
+        xSemaphoreTake(attachmentCommitMutex, 0) != pdTRUE)
+    {
+      request->send(503, "application/json", "{\"error\":\"board_busy\"}");
+      return;
+    }
+
     File file;
     bool boardBusy = false;
     if (!messageBoard.openReaderExclusive(file, boardBusy))
     {
+      if (includeAttachmentSizes) xSemaphoreGive(attachmentCommitMutex);
       request->send(boardBusy ? 503 : 500, "application/json",
                     boardBusy ? "{\"error\":\"board_busy\"}" :
                                 "{\"error\":\"board_unavailable\"}");
@@ -2871,13 +2951,15 @@ void registerRoutes()
                      static_cast<long long>(currentEpoch));
     uint32_t count = 0;
     writeMessageItems(*response, file, count, false, true, limit, beforeId, afterId, &hasMore,
-              searchTerm.isEmpty() ? nullptr : &searchTerm, priorityFilter);
+              searchTerm.isEmpty() ? nullptr : &searchTerm, priorityFilter,
+              includeAttachmentSizes);
     response->printf("],\"h\":%s,\"c\":%lu,\"u\":%lu,\"z\":%lu}",
              hasMore ? "true" : "false",
                      static_cast<unsigned long>(messageBoard.messageCount()),
                      static_cast<unsigned long>(messageBoard.usedBytes()),
                      static_cast<unsigned long>(messageBoard.totalBytes()));
     messageBoard.closeReaderExclusive(file);
+    if (includeAttachmentSizes) xSemaphoreGive(attachmentCommitMutex);
     request->send(response);
   });
 
@@ -3115,83 +3197,94 @@ void registerRoutes()
       request->send(503, "text/plain", "SD storage busy");
       return;
     }
-    const std::shared_ptr<AttachmentMutexLease> sdLease =
-        std::make_shared<AttachmentMutexLease>(attachmentCommitMutex);
-    if (!sdAttachmentStorage.committed(id.c_str(), preview))
-    {
-      request->send(404, "text/plain", "Attachment unavailable");
-      return;
-    }
     const char* contentType = "application/octet-stream";
-    bool emptyFile = false;
-    if (inlineImage)
     {
-      File file = SD.open(filename, FILE_READ);
-      uint8_t header[12]{};
-      const size_t count = file ? file.read(header, sizeof(header)) : 0;
-      if (file) file.close();
-      if (count >= 3 && header[0] == 0xff && header[1] == 0xd8 && header[2] == 0xff)
-        contentType = "image/jpeg";
-      else if (!preview && count >= 8 &&
-               memcmp(header, "\x89PNG\r\n\x1a\n", 8) == 0)
-        contentType = "image/png";
-      else if (!preview && count >= 12 &&
-               memcmp(header, "RIFF", 4) == 0 && memcmp(header + 8, "WEBP", 4) == 0)
-        contentType = "image/webp";
-      else
+      AttachmentMutexLease sdLease(attachmentCommitMutex);
+      if (!sdAttachmentStorage.committed(id.c_str(), preview))
       {
-        request->send(415, "text/plain", "Unsupported image");
+        request->send(404, "text/plain", "Attachment unavailable");
         return;
       }
-    }
-    else
-    {
       File file = SD.open(filename, FILE_READ);
       if (!file)
       {
         request->send(500, "text/plain", "Could not open attachment");
         return;
       }
-      emptyFile = file.size() == 0;
-      file.close();
-    }
-    AsyncWebServerResponse* response = nullptr;
-    if (emptyFile)
-      response = request->beginResponse(200, contentType, "");
-    else
-    {
-      // AsyncFileResponse always adds its own Content-Disposition, and browsers reject
-      // duplicates, so attachments are streamed from the open file instead.
-      auto file = std::make_shared<File>(SD.open(filename, FILE_READ));
-      if (*file)
+      const size_t size = file.size();
+      if (inlineImage)
       {
-        const size_t size = file->size();
-        response = request->beginResponse(contentType, size,
-          [file, sdLease](uint8_t* buffer, size_t maxLen, size_t index) -> size_t
-          {
-            if (!file->seek(index)) return 0;
-            return file->read(buffer, maxLen);
-          });
+        uint8_t header[12]{};
+        const size_t count = file.read(header, sizeof(header));
+        if (count < (size < sizeof(header) ? size : sizeof(header)))
+        {
+          file.close();
+          Serial.println("Could not read SD attachment header");
+          request->send(500, "text/plain", "Could not read attachment");
+          return;
+        }
+        if (count >= 3 && header[0] == 0xff && header[1] == 0xd8 && header[2] == 0xff)
+          contentType = "image/jpeg";
+        else if (!preview && count >= 8 &&
+                 memcmp(header, "\x89PNG\r\n\x1a\n", 8) == 0)
+          contentType = "image/png";
+        else if (!preview && count >= 12 &&
+                 memcmp(header, "RIFF", 4) == 0 && memcmp(header + 8, "WEBP", 4) == 0)
+          contentType = "image/webp";
+        else
+        {
+          file.close();
+          request->send(415, "text/plain", "Unsupported image");
+          return;
+        }
       }
+      AsyncWebServerResponse* response = nullptr;
+      if (size == 0)
+      {
+        file.close();
+        response = request->beginResponse(200, contentType, "");
+      }
+      else
+      {
+        if (!file.seek(0))
+        {
+          file.close();
+          Serial.println("Could not rewind SD attachment");
+          request->send(500, "text/plain", "Could not read attachment");
+          return;
+        }
+        SdAttachmentResponse* attachmentResponse = new (std::nothrow) SdAttachmentResponse(
+            contentType, size, file, attachmentCommitMutex);
+        if (attachmentResponse != nullptr && !attachmentResponse->ready())
+        {
+          delete attachmentResponse;
+          attachmentResponse = nullptr;
+        }
+        if (attachmentResponse == nullptr) file.close();
+        response = attachmentResponse;
+      }
+      if (response == nullptr)
+      {
+        request->send(500, "text/plain", "Could not open attachment");
+        return;
+      }
+      response->addHeader("X-Content-Type-Options", "nosniff");
+      response->addHeader("Cache-Control", "private, max-age=86400");
+      char fallback[32];
+      snprintf(fallback, sizeof(fallback), "attachment-%.8s%s",
+               id.c_str(), preview ? "-preview.jpg" : "");
+      const String requested = request->hasParam("name") ? request->getParam("name")->value() : "";
+      const std::string disposition =
+          AttachmentFilename::disposition(requested.c_str(), fallback, inlineImage);
+      response->addHeader("Content-Disposition", disposition.c_str());
+      const uint32_t ackTimeout = request->client()->getAckTimeout();
+      if (ackTimeout != 0 && ackTimeout < ReolinkCamera::IMAGE_ACK_TIMEOUT_MS)
+        request->client()->setAckTimeout(ReolinkCamera::IMAGE_ACK_TIMEOUT_MS);
+      // Release before send, which may immediately invoke the response callback.
+      xSemaphoreGive(attachmentCommitMutex);
+      sdLease.mutex = nullptr;
+      request->send(response);
     }
-    if (response == nullptr)
-    {
-      request->send(500, "text/plain", "Could not open attachment");
-      return;
-    }
-    response->addHeader("X-Content-Type-Options", "nosniff");
-    response->addHeader("Cache-Control", "private, max-age=86400");
-    char fallback[32];
-    snprintf(fallback, sizeof(fallback), "attachment-%.8s%s",
-             id.c_str(), preview ? "-preview.jpg" : "");
-    const String requested = request->hasParam("name") ? request->getParam("name")->value() : "";
-    const std::string disposition =
-        AttachmentFilename::disposition(requested.c_str(), fallback, inlineImage);
-    response->addHeader("Content-Disposition", disposition.c_str());
-    const uint32_t ackTimeout = request->client()->getAckTimeout();
-    if (ackTimeout != 0 && ackTimeout < ReolinkCamera::IMAGE_ACK_TIMEOUT_MS)
-      request->client()->setAckTimeout(ReolinkCamera::IMAGE_ACK_TIMEOUT_MS);
-    request->send(response);
   });
 
   server.on("/msg-board/api/time", HTTP_POST, [](AsyncWebServerRequest* request)
@@ -3492,9 +3585,9 @@ void setup()
   Serial.printf("Hardware: %s | cores: %d | PSRAM: %lu KB | flash: %lu MB | free heap: %lu KB\n",
                 ESP.getChipModel(),
                 ESP.getChipCores(),
-                static_cast<unsigned long>(ESP.getPsramSize() / 1024),
-                static_cast<unsigned long>(ESP.getFlashChipSize() / (1024 * 1024)),
-                static_cast<unsigned long>(ESP.getFreeHeap() / 1024));
+                static_cast<unsigned long>(ESP.getPsramSize() / 1000),
+                static_cast<unsigned long>(ESP.getFlashChipSize() / 1000000),
+                static_cast<unsigned long>(ESP.getFreeHeap() / 1000));
 
   if (!messageBoard.begin())
   {
@@ -3752,10 +3845,14 @@ void loop()
     if (sdAttachmentStorage.mountedAtStartup() &&
         (!sdStatsValid || now - lastSdStatsRefresh >= SD_STATS_INTERVAL_MS) &&
         attachmentCommitMutex != nullptr && !sdAttachmentStorage.uploadActive() &&
+        SdAttachmentResponse::activeTransfers() == 0 &&
         xSemaphoreTake(attachmentCommitMutex, 0) == pdTRUE)
     {
-      sdStatsValid = sdAttachmentStorage.refreshStats() || sdStatsValid;
-      lastSdStatsRefresh = now;
+      if (SdAttachmentResponse::activeTransfers() == 0)
+      {
+        sdStatsValid = sdAttachmentStorage.refreshStats() || sdStatsValid;
+        lastSdStatsRefresh = now;
+      }
       xSemaphoreGive(attachmentCommitMutex);
     }
     // Refresh the cached latest post only when a write changes the board revision.

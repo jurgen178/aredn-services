@@ -8,6 +8,7 @@ SPIClass SPI;
 FakeSD SD;
 
 #include "../SdAttachmentStorage.h"
+#include "../SdAttachmentResponse.h"
 #include "../AttachmentPromotion.h"
 #include "../AttachmentFilename.h"
 
@@ -33,6 +34,7 @@ int main()
   using Result = SdAttachmentStorage::Result;
   constexpr char id[] = "0123456789abcdef0123456789abcdef";
   const uint8_t bytes[] = {1, 2, 3};
+  assert(SdAttachmentStorage::MAX_FILE_SIZE == 6 * 1000 * 1000);
   assert(storage.beginUpload("invalid", false, 3) == Result::Invalid);
   assert(storage.beginUpload(id, true, 0) == Result::Invalid);
   assert(storage.beginUpload(id, false, SdAttachmentStorage::MAX_FILE_SIZE + 1) == Result::Invalid);
@@ -48,7 +50,94 @@ int main()
   assert(storage.stagedSize(id, false, stagedSize) && stagedSize == 3);
   assert(storage.beginUpload(id, false, 3) == Result::Exists);
   assert(storage.promote(id, false) && storage.committed(id, false));
+  const char* dataPath = "/board-attachments/files/0123456789abcdef0123456789abcdef.data.file";
+  uint8_t block[2]{};
+  FakeMutex mutex;
+  {
+    SdAttachmentResponse response("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
+    assert(response.ready() && SdAttachmentResponse::activeTransfers() == 1);
+    assert(response._fillBuffer(block, sizeof(block)) == 2);
+    assert(!mutex.held && block[0] == 1 && block[1] == 2);
+    assert(response._fillBuffer(block, sizeof(block)) == 1 && block[0] == 3);
+    assert(SdAttachmentResponse::activeTransfers() == 0);
+    assert(response._fillBuffer(block, sizeof(block)) == 0);
+  }
+  {
+    SdAttachmentResponse brieflyBusy("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
+    mutex.available = false;
+    mutex.availableAfterWait = true;
+    assert(brieflyBusy._fillBuffer(block, sizeof(block)) == 2);
+    assert(brieflyBusy._sourceValid() && block[0] == 1 && block[1] == 2);
+    mutex.availableAfterWait = false;
+  }
+  assert(SdAttachmentResponse::activeTransfers() == 0);
+  {
+    SdAttachmentResponse interrupted("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
+    assert(interrupted._fillBuffer(block, 1) == 1);
+    SD.failRead = true;
+    assert(interrupted._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);
+    assert(!interrupted._sourceValid() && !mutex.held);
+    assert(SdAttachmentResponse::activeTransfers() == 0);
+    SD.failRead = false;
+  }
+  {
+    SdAttachmentResponse busy("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
+    assert(busy._fillBuffer(block, 1) == 1);
+    mutex.available = false;
+    assert(busy._fillBuffer(block, sizeof(block)) == RESPONSE_TRY_AGAIN);
+    assert(!busy._sourceValid() && !mutex.held);
+  }
+  assert(SdAttachmentResponse::activeTransfers() == 1);
+  assert(deferredTask().function != nullptr);
+  mutex.available = true;
+  runDeferredTask();
+  assert(SdAttachmentResponse::activeTransfers() == 0 && !mutex.held);
+  {
+    SdAttachmentResponse first("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
+    SdAttachmentResponse second("application/octet-stream", 3, SD.open(dataPath, FILE_READ), &mutex);
+    assert(SdAttachmentResponse::activeTransfers() == 2);
+    assert(first._fillBuffer(block, sizeof(block)) == 2);
+    assert(first._fillBuffer(block, sizeof(block)) == 1);
+    assert(SdAttachmentResponse::activeTransfers() == 1);
+  }
+  assert(SdAttachmentResponse::activeTransfers() == 0);
+
+  const char* bigPath = "/board-attachments/files/2123456789abcdef0123456789abcdef.data.file";
+  std::vector<uint8_t> downloadBytes(4468352);
+  for (size_t i = 0; i < downloadBytes.size(); ++i)
+    downloadBytes[i] = static_cast<uint8_t>(i);
+  SD.files[bigPath] = downloadBytes;
+  SD.openCount = 0;
+  {
+    File file = SD.open(bigPath, FILE_READ);
+    SdAttachmentResponse largeResponse("application/octet-stream", downloadBytes.size(), file, &mutex);
+    uint8_t networkBlock[1436];
+    size_t downloaded = 0;
+    while (downloaded < downloadBytes.size())
+    {
+      const size_t count = largeResponse._fillBuffer(networkBlock, sizeof(networkBlock));
+      assert(count > 0 && count <= sizeof(networkBlock));
+      assert(std::memcmp(networkBlock, downloadBytes.data() + downloaded, count) == 0);
+      downloaded += count;
+      assert(!mutex.held);
+    }
+    assert(SD.openCount == 1);
+    assert(SdAttachmentResponse::activeTransfers() == 0);
+  }
+  SD.files.erase(bigPath);
   assert(storage.rollback(id, false) && storage.staged(id, false));
+
+  constexpr char largeId[] = "2123456789abcdef0123456789abcdef";
+  std::vector<uint8_t> largeBytes(1027);
+  for (size_t i = 0; i < largeBytes.size(); ++i)
+    largeBytes[i] = static_cast<uint8_t>(i);
+  SD.maxWriteLength = 256;
+  assert(storage.beginUpload(largeId, false, largeBytes.size()) == Result::Ok);
+  assert(storage.appendUpload(largeBytes.data(), largeBytes.size(), 0) == Result::Ok);
+  assert(storage.finishUpload() == Result::Ok);
+  assert(SD.files["/board-attachments/staging/2123456789abcdef0123456789abcdef.data.stage"] == largeBytes);
+  assert(storage.discard(largeId));
+  SD.maxWriteLength = SIZE_MAX;
 
   assert(storage.beginUpload(id, true, 3) == Result::Ok);
   assert(storage.appendUpload(bytes, 2, 0) == Result::Ok);
@@ -104,6 +193,10 @@ int main()
   AttachmentPromotion<SdAttachmentStorage> promotion(storage);
   assert(promotion.prepare(refs));
   assert(storage.committed(other, false) && storage.committed(other, true));
+  size_t committedSize = 0;
+  assert(storage.committedSize(other, false, committedSize) && committedSize == 3);
+  assert(storage.committedSize(other, true, committedSize) && committedSize == 3);
+  assert(!storage.committedSize("invalid", false, committedSize));
   assert(promotion.rollback());
   assert(storage.staged(other, false) && storage.staged(other, true));
 
@@ -177,6 +270,14 @@ int main()
   assert(std::strcmp(text, "1.5 MB") == 0);
   SdAttachmentStorage::formatBytes(text, sizeof(text), 31900000000ULL);
   assert(std::strcmp(text, "31.9 GB") == 0);
+  SdAttachmentStorage::formatFreeBytes(text, sizeof(text), 31890000000ULL, 31900000000ULL);
+  assert(std::strcmp(text, "31.8 GB") == 0);
+  SdAttachmentStorage::formatFreeBytes(text, sizeof(text), 31830000000ULL, 31840000000ULL);
+  assert(std::strcmp(text, "31.7 GB") == 0);
+  SdAttachmentStorage::formatFreeBytes(text, sizeof(text), 31900000000ULL, 31900000000ULL);
+  assert(std::strcmp(text, "31.9 GB") == 0);
+  SdAttachmentStorage::formatFreeBytes(text, sizeof(text), 0, 31900000000ULL);
+  assert(std::strcmp(text, "0 B") == 0);
   assert(AttachmentFilename::disposition("test.txt", "fallback", false) ==
          "attachment; filename=\"test.txt\"; filename*=UTF-8''test.txt");
   assert(AttachmentFilename::disposition("M\xc3\xbcnchen & See.png", "fallback", true) ==

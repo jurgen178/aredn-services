@@ -10,10 +10,13 @@ assert.ok(startup > 0, 'board startup exists');
 const script = fullScript.slice(0, startup);
 
 function makeElement(tag) {
-  return {
+  const element = {
     tag, children: [], handlers: {}, value: '', hidden: false, disabled: false,
+    _src: '', srcWrites: 0,
+    get src() { return this._src; },
+    set src(value) { this._src = value; this.srcWrites++; },
     textContent: '', files: [], selectionStart: 0, selectionEnd: 0,
-    classList: { toggle() {}, add() {}, remove() {} },
+    className: '',
     append(...children) { this.children.push(...children); },
     replaceWith(node) { this.replacement = node; },
     replaceChildren(...children) { this.children = children; },
@@ -24,15 +27,27 @@ function makeElement(tag) {
     },
     addEventListener(type, handler) { this.handlers[type] = handler; },
     dispatchEvent(event) { if (this.handlers[event.type]) this.handlers[event.type](event); },
+    click() { this.clicked = true; },
+    remove() { this.removed = true; },
     setRangeText(text, start, end) {
       this.value = this.value.slice(0, start) + text + this.value.slice(end);
       this.selectionStart = this.selectionEnd = start + text.length;
     },
-    setAttribute(name, value) { this[name] = value; }, removeAttribute(name) { delete this[name]; }, focus() {},
+    setAttribute(name, value) { this[name] = value; }, getAttribute(name) { return this[name]; },
+    removeAttribute(name) {
+      if (name === 'src') this._src = '';
+      else delete this[name];
+    }, focus() {},
     showModal() { this.open = true; }, close() { this.open = false; },
     getContext() { return { fillRect() {}, drawImage() {} }; },
     toBlob(callback) { callback(new Blob(['jpeg'], { type: 'image/jpeg' })); }
   };
+  element.classList = {
+    add(name) { element.className = [...new Set(`${element.className} ${name}`.trim().split(/\s+/))].join(' '); },
+    remove(name) { element.className = element.className.split(/\s+/).filter(item => item !== name).join(' '); },
+    toggle() {}
+  };
+  return element;
 }
 
 async function main() {
@@ -49,15 +64,28 @@ async function main() {
   let overrideFetch = null;
   let decodeFailure = false;
   const loaders = [];
+  const timers = [];
+  const probeTimeouts = [];
+  const body = makeElement('body');
+  const revokedUrls = [];
   const context = vm.createContext({
     document: {
       getElementById: element,
       createElement: makeElement,
       createTextNode: text => ({ tag: '#text', textContent: text }),
       createDocumentFragment: () => makeElement('#fragment'),
-      addEventListener() {}
+      addEventListener() {}, body
     },
-    window: { confirm: () => confirmResize, setTimeout() {} },
+    window: {
+      confirm: () => confirmResize,
+      setTimeout(fn, ms) {
+        if (ms === 8000) { probeTimeouts.push(fn); return 0; }
+        timers.push(fn);
+        return timers.length;
+      },
+      clearTimeout() {}
+    },
+    AbortController,
     Image: function () { const image = makeElement('img'); loaders.push(image); return image; },
     crypto: { getRandomValues(bytes) { bytes.fill(++nextId); return bytes; } },
     createImageBitmap: async () => {
@@ -72,6 +100,7 @@ async function main() {
       return { ok: true, status: 201, json: async () => ({ uploaded: true }) };
     },
     console, Blob, Uint8Array, TextEncoder, URLSearchParams, Date, Math,
+    URL: { createObjectURL: () => 'blob:download', revokeObjectURL: url => revokedUrls.push(url) },
     Event: class { constructor(type) { this.type = type; } },
     performance: { now: () => 0 }
   });
@@ -101,16 +130,23 @@ async function main() {
     'successful uploads are not repeated on retry');
 
   const fragment = run(`renderMarkdown("![photo](attachment:${id})", 1)`);
-  const button = fragment.children[0].children[0];
+  const button = fragment.children[0].children[0].children[0];
   assert.equal(button.tag, 'button');
   assert.match(button.children[0].src, /preview=1/);
   assert.equal(new URL(button.children[0].src, 'http://localhost').searchParams.get('name'),
     'photo-preview.jpg');
   assert.equal(fragment.children[0].children.length, 1, 'images do not have a separate download link');
   assert.equal(button['aria-expanded'], 'false');
+  const loadingStatus = fragment.children[0].children[0].children[1];
+  assert.equal(loadingStatus.role, 'status');
   button.handlers.click();
-  assert.match(button.children[0].src, /preview=1/, 'preview stays until the original is loaded');
+  assert.equal(button.children[0], loaders[0], 'the loading original is visible immediately');
+  assert.match(button.children[0].src, /image=1/);
+  assert.equal(button['aria-expanded'], 'true');
+  assert.match(button.className, /expanded/);
   assert.equal(button['aria-busy'], 'true');
+  assert.match(button.className, /\bloading\b/);
+  assert.equal(loadingStatus.textContent, 'Loading image...');
   assert.match(loaders[0].src, /image=1/);
   assert.equal(new URL(loaders[0].src, 'http://localhost').searchParams.get('name'), 'photo');
   loaders[0].handlers.load();
@@ -118,19 +154,91 @@ async function main() {
   assert.equal(new URL(button.children[0].src, 'http://localhost').searchParams.get('name'), 'photo');
   assert.equal(button['aria-expanded'], 'true');
   assert.match(button.className, /expanded/);
-  const refreshed = run(`renderMarkdown("![photo](attachment:${id})", 1)`).children[0].children[0];
+  assert.doesNotMatch(button.className, /\bloading\b/);
+  assert.equal(button['aria-busy'], undefined);
+  assert.equal(loadingStatus.textContent, '');
+  const refreshed = run(`renderMarkdown("![photo](attachment:${id})", 1)`).children[0].children[0].children[0];
   assert.match(refreshed.children[0].src, /image=1/, 'expanded image stays open on refresh');
-  const otherMessage = run(`renderMarkdown("![photo](attachment:${id})", 2)`).children[0].children[0];
+  const otherMessage = run(`renderMarkdown("![photo](attachment:${id})", 2)`).children[0].children[0].children[0];
   assert.match(otherMessage.children[0].src, /preview=1/, 'other messages remain collapsed');
   refreshed.handlers.click();
   assert.match(refreshed.children[0].src, /preview=1/);
   assert.equal(refreshed['aria-expanded'], 'false');
   assert.equal(refreshed.children[0].alt, 'photo');
   const broken = run(`renderMarkdown("![gone](attachment:${id})", 3)`).children[0].children[0];
-  broken.children[0].handlers.error();
+  overrideFetch = async () => ({ status: 404 });
+  await broken.children[0].children[0].handlers.error();
   assert.equal(broken.replacement.className, 'attachment-unavailable');
   assert.equal(broken.replacement.textContent, '📎 gone (unavailable)');
-  const collapsed = run(`renderMarkdown("![photo](attachment:${id})", 1)`).children[0].children[0];
+  const corruptId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const corrupt = run(`renderMarkdown("![corrupt](attachment:${corruptId})", 7)`).children[0].children[0];
+  let probeSignal;
+  let probeBodyRead = false;
+  overrideFetch = async (url, options) => {
+    probeSignal = options.signal;
+    return {
+      ok: true, status: 200,
+      blob: async () => { probeBodyRead = true; return new Blob(['corrupt']); }
+    };
+  };
+  const corruptImage = corrupt.children[0].children[0];
+  for (let attempt = 1; attempt < 5; attempt++) {
+    await corruptImage.handlers.error();
+    assert.equal(corrupt.replacement, undefined, 'an image that still fails is retried first');
+    assert.equal(probeSignal.aborted, true, 'the probe request is aborted after reading the status');
+    timers.shift()();
+  }
+  await corruptImage.handlers.error();
+  assert.equal(probeBodyRead, false, 'the probe never downloads the file');
+  assert.equal(corrupt.replacement.textContent, '📎 corrupt (unavailable)');
+  assert.equal(run(`renderMarkdown("![corrupt](attachment:${corruptId})", 7)`)
+    .children[0].children[0].textContent, '📎 corrupt (unavailable)',
+  'rerender does not retry corrupt data');
+  assert.equal(timers.length, 0, 'invalid image data is not retried indefinitely');
+  const valid = run(`renderMarkdown("![valid](attachment:${id})", 6)`).children[0].children[0];
+  await valid.children[0].children[0].handlers.error();
+  assert.equal(valid.replacement, undefined, 'a reachable image is retried');
+  timers.shift()();
+
+  const unreachable = run(`renderMarkdown("![unreachable](attachment:${id})", 14)`).children[0].children[0];
+  const unreachableImage = unreachable.children[0].children[0];
+  overrideFetch = async (url, options) => new Promise((resolve, reject) => {
+    options.signal.addEventListener('abort', () => reject(new Error('aborted')));
+  });
+  const stalled = unreachableImage.handlers.error();
+  await new Promise(setImmediate);
+  probeTimeouts.pop()();
+  await stalled;
+  assert.equal(unreachable.replacement, undefined, 'a stalled probe times out and is retried');
+  assert.equal(timers.length, 1);
+  timers.shift()();
+  overrideFetch = async () => { throw new Error('offline'); };
+  for (let attempt = 2; attempt < 20; attempt++) {
+    await unreachableImage.handlers.error();
+    assert.equal(unreachable.replacement, undefined, 'transient failures keep retrying');
+    timers.shift()();
+  }
+  await unreachableImage.handlers.error();
+  assert.equal(unreachable.replacement.textContent, '📎 unreachable (unavailable)',
+    'an unreachable image stops retrying');
+  assert.equal(timers.length, 0);
+  assert.equal(run(`invalidAttachmentImages.has('${id}:preview')`), false,
+    'unreachable images are not remembered as invalid');
+  overrideFetch = async () => ({ status: 503, text: async () => 'SD storage busy' });
+  const busy = run(`renderMarkdown("![busy](attachment:${id})", 8)`).children[0].children[0];
+  const busyImage = busy.children[0].children[0];
+  const writes = busyImage.srcWrites;
+  await busyImage.handlers.error();
+  assert.equal(busy.replacement, undefined, 'busy storage is not reported as missing');
+  assert.match(busyImage.alt, /retrying/);
+  timers.shift()();
+  assert.equal(busyImage.srcWrites, writes + 1, 'busy image is retried automatically');
+  await busyImage.handlers.error();
+  run('renderMessages([])');
+  timers.shift()();
+  assert.equal(busyImage.srcWrites, writes + 1, 'old images are not retried after rerender');
+  overrideFetch = null;
+  const collapsed = run(`renderMarkdown("![photo](attachment:${id})", 1)`).children[0].children[0].children[0];
   assert.match(collapsed.children[0].src, /preview=1/, 'collapsed state survives refresh');
   const fileFragment = run(`renderMarkdown("[notes.pdf](attachment:${id})")`);
   const fileLink = fileFragment.children[0].children[0];
@@ -139,8 +247,28 @@ async function main() {
   assert.equal(fileLink.download, 'notes.pdf');
   assert.equal(new URL(fileLink.href, 'http://localhost').searchParams.get('name'), 'notes.pdf');
 
+  const sizedImage = run(`renderMarkdown("![photo](attachment:${id})", 1, [{
+    id: '${id}', size: 1500, previewSize: 256
+  }])`);
+  assert.equal(sizedImage.children[0].children[0].className, 'attachment-image');
+  assert.equal(sizedImage.children[0].children[0].children[0].tag, 'button');
+  assert.equal(sizedImage.children[0].children[0].children[1].textContent,
+    'preview: 256 B · original: 1.5 KB');
+  const sizedFile = run(`renderMarkdown("[notes.pdf](attachment:${id})", '', [{
+    id: '${id}', size: 4096
+  }])`);
+  assert.equal(sizedFile.children[0].children[0].textContent, 'notes.pdf (4.1 KB)');
+
+  run(`renderMessages([{
+    i: 17, t: 0, u: 'N0CALL', m: '![photo](attachment:${id})', p: 'green',
+    a: [{ id: '${id}', size: 1500, previewSize: 256 }]
+  }])`);
+  assert.equal(element('messageList').children[0].children[1]
+    .children[0].children[0].children[0].children[1].textContent,
+  'preview: 256 B · original: 1.5 KB');
+
   const unicodeImage = run(`renderMarkdown("![München & See.png](attachment:${id})", 4)`)
-    .children[0].children[0];
+    .children[0].children[0].children[0];
   assert.equal(new URL(unicodeImage.children[0].src, 'http://localhost').searchParams.get('name'),
     'München & See-preview.jpg');
   unicodeImage.handlers.click();
@@ -150,21 +278,142 @@ async function main() {
   assert.equal(new URL(unicodeImage.children[0].src, 'http://localhost').searchParams.get('name'),
     'München & See.png');
 
+  const expandingContainer = run(`renderMarkdown("![retry](attachment:${id})", 11)`)
+    .children[0].children[0];
+  const expanding = expandingContainer.children[0];
+  expanding.handlers.click();
+  const fullImage = loaders[2];
+  overrideFetch = async () => ({ status: 503, text: async () => 'SD storage busy' });
+  const fullWrites = fullImage.srcWrites;
+  await fullImage.handlers.error();
+  assert.equal(expanding['aria-busy'], 'true');
+  assert.match(expanding.className, /\bloading\b/);
+  assert.equal(expandingContainer.children[1].textContent, 'Waiting to load image; retrying...');
+  assert.equal(expanding.children[0], fullImage, 'the original remains visible during a retry');
+  timers.shift()();
+  assert.equal(fullImage.srcWrites, fullWrites + 1);
+  fullImage.handlers.load();
+  assert.equal(expanding['aria-expanded'], 'true');
+  assert.match(expanding.children[0].src, /image=1/);
+
+  const cancelledContainer = run(`renderMarkdown("![cancel](attachment:${id})", 12)`)
+    .children[0].children[0];
+  const cancelled = cancelledContainer.children[0];
+  cancelled.handlers.click();
+  const cancelledLoader = loaders[3];
+  await cancelledLoader.handlers.error();
+  const cancelledWrites = cancelledLoader.srcWrites;
+  cancelled.handlers.click();
+  assert.equal(cancelledLoader.src, '', 'collapse stops the original download');
+  timers.shift()();
+  assert.equal(cancelledLoader.srcWrites, cancelledWrites, 'collapse cancels the original retry');
+  assert.equal(cancelled['aria-busy'], undefined);
+  assert.doesNotMatch(cancelled.className, /\bloading\b/);
+  assert.equal(cancelledContainer.children[1].textContent, '');
+  cancelledLoader.handlers.load();
+  assert.match(cancelled.children[0].src, /preview=1/, 'a late load does not reopen a cancelled image');
+
+  const unavailableContainer = run(`renderMarkdown("![missing](attachment:${id})", 14)`)
+    .children[0].children[0];
+  const unavailableButton = unavailableContainer.children[0];
+  unavailableButton.handlers.click();
+  overrideFetch = async () => ({ status: 404 });
+  await loaders.at(-1).handlers.error();
+  assert.equal(unavailableButton['aria-busy'], undefined);
+  assert.doesNotMatch(unavailableButton.className, /\bloading\b/);
+  assert.equal(unavailableButton['aria-expanded'], 'false');
+  assert.match(unavailableButton.children[0].src, /preview=1/, 'unavailable original restores the preview');
+  assert.equal(unavailableContainer.children[1].textContent, 'Original missing unavailable');
+
+  const message = `[{ i: 18, t: 0, u: 'N0CALL', m: '![refresh](attachment:${id})', p: 'green',
+    a: [{ id: '${id}', size: 2000000, previewSize: 256 }] }]`;
+  run(`renderMessages(${message})`);
+  const firstContainer = element('messageList').children[0].children[1].children[0].children[0].children[0];
+  firstContainer.children[0].handlers.click();
+  const oldLoader = loaders.at(-1);
+  const loaderCount = loaders.length;
+  run(`renderMessages(${message})`);
+  const newContainer = element('messageList').children[0].children[1].children[0].children[0].children[0];
+  const newButton = newContainer.children[0];
+  assert.equal(newButton.children[0], oldLoader, 'refresh keeps the loading original visible');
+  assert.match(newButton.className, /\bloading\b/);
+  assert.equal(newButton['aria-expanded'], 'true');
+  assert.equal(newContainer.children[2].textContent, 'Loading image...');
+  assert.equal(loaders.length, loaderCount, 'refresh keeps the original download');
+  run(`renderMessages(${message})`);
+  oldLoader.handlers.load();
+  const latestContainer = element('messageList').children[0].children[1].children[0].children[0].children[0];
+  assert.equal(latestContainer.children[0].children[0], oldLoader,
+    'the downloaded image itself is displayed without another request');
+  assert.equal(oldLoader.srcWrites, 1);
+  assert.equal(latestContainer.children[2].textContent, '');
+
+  const retryMessage = `[{ i: 19, t: 0, u: 'N0CALL', m: '![slow](attachment:${id})', p: 'green' }]`;
+  run(`renderMessages(${retryMessage})`);
+  const retryContainer = element('messageList').children[0].children[1].children[0].children[0].children[0];
+  retryContainer.children[0].handlers.click();
+  const retryLoader = loaders.at(-1);
+  overrideFetch = async () => ({ status: 503, text: async () => 'SD storage busy' });
+  await retryLoader.handlers.error();
+  run(`renderMessages(${retryMessage})`);
+  const updatedRetry = element('messageList').children[0].children[1].children[0].children[0].children[0];
+  assert.equal(loaders.at(-1), retryLoader, 'refresh keeps the retry in progress');
+  assert.equal(updatedRetry.children[1].textContent, 'Waiting to load image; retrying...');
+  updatedRetry.children[0].handlers.click();
+  timers.shift()();
+  assert.equal(retryLoader.srcWrites, 1, 'cancelling after refresh stops the pending retry');
+  assert.equal(updatedRetry.children[1].textContent, '');
+
+  overrideFetch = null;
+
+  let downloadAttempts = 0;
+  overrideFetch = async () => ++downloadAttempts === 1
+    ? { ok: false, status: 503, text: async () => 'SD storage busy' }
+    : { ok: true, blob: async () => new Blob(['file']) };
+  context.downloadLink = fileLink;
+  const downloading = run(`downloadAttachment(downloadLink, 'notes.pdf')`);
+  await new Promise(setImmediate);
+  assert.match(fileLink.textContent, /waiting to download/);
+  run(`renderMessages([{ i: 18, t: 0, u: 'N0CALL',
+    m: '[notes.pdf](attachment:${id})', p: 'green' }])`);
+  const refreshedLink = element('messageList').children[0].children[1].children[0].children[0].children[0];
+  assert.match(refreshedLink.textContent, /waiting to download/);
+  assert.equal(refreshedLink['aria-busy'], 'true');
+  context.downloadLink = refreshedLink;
+  await run(`downloadAttachment(downloadLink, 'notes.pdf')`);
+  assert.equal(downloadAttempts, 1, 'rerendered link cannot start a second download');
+  timers.shift()();
+  await downloading;
+  assert.equal(downloadAttempts, 2);
+  assert.equal(refreshedLink['aria-busy'], undefined);
+  assert.equal(refreshedLink.textContent, 'notes.pdf');
+  assert.equal(body.children.at(-1).download, 'notes.pdf');
+  assert.equal(body.children.at(-1).clicked, true);
+  timers.shift()();
+  assert.deepEqual(revokedUrls, ['blob:download']);
+  overrideFetch = async () => ({ ok: false, status: 404 });
+  await run(`downloadAttachment(downloadLink, 'notes.pdf')`);
+  assert.match(refreshedLink.textContent, /download failed: 404/);
+  assert.equal(timers.length, 0, 'missing files do not retry indefinitely');
+  overrideFetch = null;
+
   await row.children[2].handlers.click();
   assert.equal(run('selectedAttachments.length'), 0);
   assert.equal(element('messageText').value, '');
   assert.ok(requests.some(request => request.options?.method === 'DELETE'));
 
   confirmResize = false;
-  input.files = [{ name: 'too-big.jpg', type: 'image/jpeg', size: 5 * 1024 * 1024 + 1 }];
+  const maxFileSize = 6000000;
+  input.files = [{ name: 'too-big.jpg', type: 'image/jpeg', size: maxFileSize + 1 }];
   await input.handlers.change();
   assert.equal(run('selectedAttachments.length'), 0);
-  assert.match(element('formStatus').textContent, /5 MiB/);
+  assert.match(element('formStatus').textContent, /6 MB/);
 
-  input.files = [{ name: 'max.pdf', type: 'application/pdf', size: 5 * 1024 * 1024 }];
+  input.files = [{ name: 'max.pdf', type: 'application/pdf', size: maxFileSize }];
   await input.handlers.change();
   assert.equal(run('selectedAttachments.length'), 1);
-  assert.equal(run('selectedAttachments[0].file.size'), 5 * 1024 * 1024);
+  assert.equal(run('selectedAttachments[0].file.size'), maxFileSize);
+  assert.equal(element('attachmentList').children[0].children[0].textContent, 'max.pdf (6.0 MB)');
   await element('attachmentList').children[0].children[1].handlers.click();
   assert.equal(run('selectedAttachments.length'), 0);
 
@@ -254,6 +503,16 @@ async function main() {
   assert.equal(element('editAttachmentControls').hidden, true);
   const unavailable = run(`renderMarkdown("[file](attachment:${id})")`);
   assert.equal(unavailable.children[0].children[0].textContent, '📎 file (unavailable)');
+  run('attachmentStorageAvailable = null');
+  overrideFetch = async () => { throw new Error('offline'); };
+  await run('refreshAttachmentAvailability()');
+  const checking = run(`renderMarkdown("[file](attachment:${id})")`);
+  assert.match(checking.children[0].children[0].textContent, /checking storage/);
+  mounted = true;
+  overrideFetch = null;
+  timers.shift()();
+  await new Promise(setImmediate);
+  assert.equal(run('attachmentStorageAvailable'), true, 'status check recovers automatically');
   console.log('Board attachment UI tests passed.');
 }
 

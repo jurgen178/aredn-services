@@ -13,7 +13,7 @@
 class SdAttachmentStorage
 {
 public:
-  static constexpr size_t MAX_FILE_SIZE = 5 * 1024 * 1024;
+  static constexpr size_t MAX_FILE_SIZE = 6000000;
   static constexpr size_t MAX_PREVIEW_SIZE = 32 * 1024;
   static constexpr size_t MAX_STAGED_PARTS = 64;
 
@@ -24,25 +24,25 @@ public:
     mountedAtStartup_ = false;
     if (!SD.begin(SS, SPI, 4000000, "/sd", 12, false))
     {
-      Serial.println("SD attachment storage unavailable; text messages remain available");
+      Serial.println("  SD attachment storage unavailable; text messages remain available");
       return false;
     }
     if (SD.cardType() == CARD_NONE)
     {
       SD.end();
-      Serial.println("No SD card found; text messages remain available");
+      Serial.println("  No SD card found; text messages remain available");
       return false;
     }
     if ((!SD.exists("/board-attachments") && !SD.mkdir("/board-attachments")) ||
         (!SD.exists("/board-attachments/staging") && !SD.mkdir("/board-attachments/staging")) ||
         (!SD.exists("/board-attachments/files") && !SD.mkdir("/board-attachments/files")))
     {
-      Serial.println("SD attachment directories unavailable");
+      Serial.println("  SD attachment directories unavailable");
       SD.end();
       return false;
     }
     mountedAtStartup_ = true;
-    Serial.println("SD attachment storage mounted");
+    Serial.println("  SD attachment storage mounted");
     return true;
   }
 
@@ -118,6 +118,29 @@ public:
     else std::snprintf(output, length, "%.1f GB", static_cast<double>(bytes) / 1e9);
   }
 
+  static void formatFreeBytes(char* output, size_t length, uint64_t freeBytes, uint64_t cardBytes)
+  {
+    if (freeBytes >= cardBytes || freeBytes < 1000ULL)
+    {
+      formatBytes(output, length, freeBytes);
+      return;
+    }
+
+    const uint64_t step = freeBytes < 1000000ULL ? 100ULL
+        : freeBytes < 1000000000ULL ? 100000ULL : 100000000ULL;
+    uint64_t displayedBytes = freeBytes - freeBytes % step;
+    char freeText[32];
+    char cardText[32];
+    formatBytes(freeText, sizeof(freeText), displayedBytes);
+    formatBytes(cardText, sizeof(cardText), cardBytes);
+    // Keep occupied space visible even when the rounded card size equals the floored free size.
+    if (std::strcmp(freeText, cardText) == 0 && displayedBytes >= step)
+    {
+      displayedBytes -= step;
+    }
+    formatBytes(output, length, displayedBytes);
+  }
+
   Result beginUpload(const char* id, bool preview, size_t total)
   {
     if (!mountedAtStartup_) return Result::Unavailable;
@@ -157,7 +180,20 @@ public:
     if (!uploadActive_.load() || !uploadFile_ || data == nullptr || length == 0 ||
         offset != uploadReceived_ || length > uploadExpected_ - uploadReceived_)
       return Result::Invalid;
-    if (uploadFile_.write(data, length) != length) return Result::IoError;
+    // Work around intermittent multi-sector write failures observed with Arduino Nano ESP32
+    // core 2.0.18-arduino.5. Sub-sector writes keep FatFs on the single-sector path.
+    // The current upstream SD driver waits after the stop token before checking card status:
+    // https://github.com/espressif/arduino-esp32/blob/master/libraries/SD/src/sd_diskio.cpp
+    // Re-evaluate this workaround when the Nano core includes that change.
+    constexpr size_t MAX_WRITE_PIECE = 256;
+    size_t written = 0;
+    while (written < length)
+    {
+      const size_t piece = length - written < MAX_WRITE_PIECE ? length - written : MAX_WRITE_PIECE;
+      if (uploadFile_.write(data + written, piece) != piece) break;
+      written += piece;
+    }
+    if (written != length) return Result::IoError;
     uploadReceived_ += length;
     return Result::Ok;
   }
@@ -216,6 +252,18 @@ public:
     char filename[96];
     path(filename, sizeof(filename), id, preview, "file");
     return SD.exists(filename);
+  }
+
+  bool committedSize(const char* id, bool preview, size_t& size) const
+  {
+    if (!mountedAtStartup_ || !AttachmentReferences::validId(id)) return false;
+    char filename[96];
+    path(filename, sizeof(filename), id, preview, "file");
+    File file = SD.open(filename, FILE_READ);
+    if (!file) return false;
+    size = file.size();
+    file.close();
+    return true;
   }
 
   bool promote(const char* id, bool preview)

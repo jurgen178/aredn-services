@@ -380,12 +380,16 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     .attachment-item { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .attachment-item span { flex: 1 1 130px; overflow-wrap: anywhere; }
     .attachment-item button { min-height: 34px; padding: 0 10px; }
-    .attachment-preview { display: inline-block; max-width: 180px; padding: 0; background: transparent; vertical-align: middle; }
+    .attachment-image { display: inline-flex; flex-direction: column; align-items: flex-start; max-width: 100%; vertical-align: middle; }
+    .attachment-preview { position: relative; display: inline-block; max-width: 180px; padding: 0; background: transparent; }
+    .attachment-preview:hover:not(:disabled) { background: transparent; }
     .attachment-preview img { display: block; max-width: 100%; max-height: 150px; }
     .attachment-preview.expanded { max-width: 100%; }
     .attachment-preview.expanded img { max-height: none; }
     .attachment-preview.loading { cursor: progress; }
-    .attachment-preview.loading img { opacity: 0.5; }
+    .attachment-loading-status { color: var(--muted); font-size: 0.85em; }
+    .attachment-loading-status:not(:empty) { margin-top: 3px; }
+    .attachment-caption { margin-top: 3px; color: var(--muted); font-size: 0.85em; }
     .attachment-unavailable { color: #8a8f98; font-style: italic; }
 
     .message-admin-actions {
@@ -584,7 +588,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         <option value="red">Red · urgent</option>
       </select>
       <div id="editAttachmentControls" hidden>
-        <label for="editAttachmentFiles">Attachments (up to 4 files, max 5 MiB per file)</label>
+        <label for="editAttachmentFiles">Attachments (up to 4 files, max 6 MB per file)</label>
         <input id="editAttachmentFiles" type="file" multiple>
         <div id="editAttachmentList" class="attachment-list"></div>
       </div>
@@ -652,7 +656,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         <p class="admin-note">Optional formatting: <code># heading</code>, <code>**bold**</code>, <code>*italic*</code>, <code>- list</code></p>
 
         <div id="attachmentControls" hidden>
-          <label for="attachmentFiles">Attachments (up to 4 files, max 5 MiB per file)</label>
+          <label for="attachmentFiles">Attachments (up to 4 files, max 6 MB per file)</label>
           <input id="attachmentFiles" type="file" multiple>
           <div id="attachmentList" class="attachment-list"></div>
         </div>
@@ -794,9 +798,14 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     let selectedPriority = 'all';
     let selectedAttachments = [];
     let editAttachments = [];
-    let attachmentStorageAvailable = false;
+    let attachmentStorageAvailable = null;
+    let attachmentStatusRetryTimer = 0;
+    let attachmentRenderGeneration = 0;
+    const attachmentDownloads = new Map();
     const expandedAttachments = new Set();
-    const MAX_ATTACHMENT_SIZE = 5 * 1024 * 1024;
+    const loadingAttachments = new Map();
+    const invalidAttachmentImages = new Set();
+    const MAX_ATTACHMENT_SIZE = 6000000;
     const MAX_ATTACHMENTS = 4;
     let editDialogResolve = null;
     const POLL_INTERVAL_MS = 30000;
@@ -1008,6 +1017,14 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         (name ? `&name=${encodeURIComponent(name)}` : '');
     }
 
+    function formatAttachmentSize(bytes) {
+      if (!Number.isSafeInteger(bytes) || bytes < 0) return null;
+      if (bytes < 1000) return `${bytes} B`;
+      if (bytes < 1000000) return `${(bytes / 1000).toFixed(1)} KB`;
+      if (bytes < 1000000000) return `${(bytes / 1000000).toFixed(1)} MB`;
+      return `${(bytes / 1000000000).toFixed(1)} GB`;
+    }
+
     function previewFilename(label) {
       const base = label.replace(/\.[^.]+$/, '') || label;
       return `${attachmentLabel(base)}-preview.jpg`;
@@ -1021,7 +1038,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         row.className = 'attachment-item';
         const label = document.createElement('span');
         label.textContent = attachment.file
-          ? `${attachment.name} (${Math.ceil(attachment.file.size / 1024)} KiB)`
+          ? `${attachment.name} (${formatAttachmentSize(attachment.file.size)})`
           : attachment.name;
         row.append(label);
         if (attachment.image) {
@@ -1113,7 +1130,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           }
         }
         if (data.size > MAX_ATTACHMENT_SIZE) {
-          throw new Error(`${file.name}: file must be at most 5 MiB.`);
+          throw new Error(`${file.name}: file must be at most 6 MB.`);
         }
         attachments.push({
           id: attachmentId(), name, file: data, preview, image,
@@ -1188,14 +1205,139 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         const response = await fetch(`${API_BASE}/attachments/status`, { cache: 'no-store' });
         if (!response.ok) throw new Error('SD status unavailable');
         const status = await response.json();
-        attachmentStorageAvailable = status.available === true;
+        if (typeof status.available !== 'boolean') throw new Error('Invalid SD status');
+        attachmentStorageAvailable = status.available;
       } catch (error) {
         console.error('Could not check attachment storage:', error);
-        attachmentStorageAvailable = false;
+        if (!attachmentStatusRetryTimer) {
+          attachmentStatusRetryTimer = window.setTimeout(() => {
+            attachmentStatusRetryTimer = 0;
+            void refreshAttachmentAvailability();
+          }, 2000 + Math.random() * 1000);
+        }
       }
-      attachmentControls.hidden = !attachmentStorageAvailable;
-      editAttachmentControls.hidden = !attachmentStorageAvailable;
+      attachmentControls.hidden = attachmentStorageAvailable !== true;
+      editAttachmentControls.hidden = attachmentStorageAvailable !== true;
       renderMessages(loadedMessages);
+    }
+
+    const ATTACHMENT_PROBE_TIMEOUT_MS = 8000;
+    const ATTACHMENT_MAX_BROKEN_RESPONSES = 5;
+    const ATTACHMENT_MAX_TRANSIENT_FAILURES = 20;
+
+    function attachmentImageRetry(image, isCurrent, onUnavailable, onWaiting) {
+      let delay = 500;
+      let brokenResponses = 0;
+      let transientFailures = 0;
+      return async () => {
+        if (!isCurrent()) return;
+        const source = image.src;
+        const stillCurrent = () => isCurrent() && image.src === source;
+        console.error('Attachment image failed to load; checking storage:', source);
+        onWaiting();
+        // An img error does not expose the HTTP status, so probe the URL. Only the
+        // status is read; aborting the request keeps the probe from transferring the file.
+        let outcome = 'transient';
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), ATTACHMENT_PROBE_TIMEOUT_MS);
+        try {
+          const response = await fetch(source, { cache: 'no-store', signal: controller.signal });
+          if (response.status === 404 || response.status === 415) outcome = 'missing';
+          else if (response.status === 503 && (await response.text()) === 'SD storage unavailable') outcome = 'missing';
+          else if (response.ok) outcome = 'broken';
+        } catch (error) {
+          console.error('Could not check attachment image:', error);
+        } finally {
+          window.clearTimeout(timeout);
+          controller.abort();
+        }
+        if (!stillCurrent()) return;
+        if (outcome === 'missing') {
+          onUnavailable();
+          return;
+        }
+        // The server answers but the image still fails: interrupted or corrupt data.
+        if (outcome === 'broken' && ++brokenResponses >= ATTACHMENT_MAX_BROKEN_RESPONSES) {
+          console.error('Attachment image cannot be loaded:', source);
+          onUnavailable('invalid');
+          return;
+        }
+        if (outcome === 'transient' && ++transientFailures >= ATTACHMENT_MAX_TRANSIENT_FAILURES) {
+          console.error('Attachment image unreachable:', source);
+          onUnavailable();
+          return;
+        }
+        const retryDelay = delay + Math.random() * delay * 0.25;
+        delay = Math.min(delay * 2, 10000);
+        window.setTimeout(() => {
+          if (stillCurrent()) image.src = source;
+        }, retryDelay);
+      };
+    }
+
+    function showDownloadState(link, state) {
+      const text = state.links.get(link);
+      link.textContent = text + state.suffix;
+      if (state.active) link.setAttribute('aria-busy', 'true');
+      else link.removeAttribute('aria-busy');
+    }
+
+    async function downloadAttachment(link, label) {
+      const url = link.href;
+      if (attachmentDownloads.has(url)) return;
+      const state = { active: true, suffix: '', links: new Map([[link, link.textContent]]) };
+      attachmentDownloads.set(url, state);
+      const update = suffix => {
+        state.suffix = suffix;
+        for (const element of state.links.keys()) showDownloadState(element, state);
+      };
+      update('');
+      let delay = 500;
+      try {
+        for (;;) {
+          let blob;
+          try {
+            const response = await fetch(url);
+            if (response.ok) {
+              blob = await response.blob();
+            } else if (response.status < 500) {
+              console.error(`Attachment download failed: HTTP ${response.status}`);
+              update(` (download failed: ${response.status})`);
+              return;
+            } else if (response.status === 503 &&
+                       (await response.text()) === 'SD storage unavailable') {
+              console.error('Attachment storage is unavailable');
+              update(' (storage unavailable)');
+              return;
+            } else if (response.body && !response.bodyUsed) {
+              await response.body.cancel();
+            }
+            if (!response.ok && response.status !== 503)
+              console.error(`Attachment download failed: HTTP ${response.status}; retrying`);
+          } catch (error) {
+            console.error('Attachment download interrupted:', error);
+          }
+          if (blob) {
+            const objectUrl = URL.createObjectURL(blob);
+            const download = document.createElement('a');
+            download.href = objectUrl;
+            download.download = label;
+            document.body.append(download);
+            download.click();
+            download.remove();
+            window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+            return;
+          }
+          update(' (waiting to download...)');
+          await new Promise(resolve => window.setTimeout(resolve, delay + Math.random() * delay * 0.25));
+          delay = Math.min(delay * 2, 10000);
+        }
+      } finally {
+        state.active = false;
+        if (state.suffix === ' (waiting to download...)') state.suffix = '';
+        for (const element of state.links.keys()) showDownloadState(element, state);
+        attachmentDownloads.delete(url);
+      }
     }
 
     function setAdminState(authenticated, statusText = '') {
@@ -1286,6 +1428,10 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         const attachment = token.match(/^(!?)\[([^\]\n]*)\]\(attachment:([0-9a-f]{32})\)$/);
         if (attachment !== null) {
           const label = attachment[2] || 'Attachment';
+          const sizeInfo = imageState.attachmentSizes.get(attachment[3]);
+          const key = attachment[1]
+            ? `${imageState.messageId}:${imageState.index++}:${attachment[3]}` : '';
+          const imagePart = expandedAttachments.has(key) && !loadingAttachments.has(key) ? 'image' : 'preview';
           const unavailablePlaceholder = () => {
             const placeholder = document.createElement('span');
             placeholder.className = 'attachment-unavailable';
@@ -1293,61 +1439,174 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             placeholder.textContent = `📎 ${label} (unavailable)`;
             return placeholder;
           };
-          if (!attachmentStorageAvailable) {
+          if (attachmentStorageAvailable === null) {
+            const placeholder = document.createElement('span');
+            placeholder.className = 'attachment-unavailable';
+            placeholder.textContent = `📎 ${label} (checking storage)`;
+            parent.append(placeholder);
+          } else if (!attachmentStorageAvailable) {
+            parent.append(unavailablePlaceholder());
+          } else if (attachment[1] && invalidAttachmentImages.has(`${attachment[3]}:${imagePart}`)) {
             parent.append(unavailablePlaceholder());
           } else if (attachment[1]) {
-            const key = `${imageState.messageId}:${imageState.index++}:${attachment[3]}`;
+            const container = document.createElement('span');
+            container.className = 'attachment-image';
             const button = document.createElement('button');
             button.type = 'button';
-            const image = document.createElement('img');
+            let image = document.createElement('img');
+            const loadingStatus = document.createElement('span');
+            loadingStatus.className = 'attachment-loading-status';
+            loadingStatus.setAttribute('role', 'status');
             image.loading = 'lazy';
             let expanded = expandedAttachments.has(key);
-            let request = 0;
-            function updateImage() {
-              button.className = expanded ? 'attachment-preview expanded' : 'attachment-preview';
+            const generation = attachmentRenderGeneration;
+            function updateImage(keepSource = false) {
+              const showingOriginal = expanded && !loadingAttachments.has(key);
+              button.className = showingOriginal ? 'attachment-preview expanded' : 'attachment-preview';
               button.title = `${expanded ? 'Collapse' : 'Expand'} ${label}`;
-              button.setAttribute('aria-expanded', String(expanded));
+              button.setAttribute('aria-expanded', String(showingOriginal));
               image.alt = label;
-              image.src = attachmentUrl(attachment[3], expanded ? 'image' : 'preview',
-                                        expanded ? label : previewFilename(label));
+              if (!keepSource) {
+                image.src = attachmentUrl(attachment[3], showingOriginal ? 'image' : 'preview',
+                                          showingOriginal ? label : previewFilename(label));
+              }
             }
-            image.addEventListener('error', () => {
-              request++;
-              button.replaceWith(unavailablePlaceholder());
-            });
+            function watchVisibleImage(visibleImage) {
+              visibleImage.addEventListener('error', attachmentImageRetry(
+                visibleImage, () => generation === attachmentRenderGeneration && image === visibleImage,
+                reason => {
+                  if (reason === 'invalid') {
+                    const part = visibleImage.src.includes('preview=1') ? 'preview' : 'image';
+                    invalidAttachmentImages.add(`${attachment[3]}:${part}`);
+                  }
+                  container.replaceWith(unavailablePlaceholder());
+                },
+                () => { visibleImage.alt = `Could not load ${label}; retrying...`; }));
+              visibleImage.addEventListener('load', () => { visibleImage.alt = label; });
+            }
+            watchVisibleImage(image);
             updateImage();
             button.append(image);
+            function loadOriginal() {
+              let state = loadingAttachments.get(key);
+              const start = !state;
+              if (start) {
+                state = { image: new Image(), waiting: false, view: null };
+                loadingAttachments.set(key, state);
+              }
+              state.image.alt = label;
+              button.replaceChildren(state.image);
+              button.classList.add('expanded');
+              button.classList.add('loading');
+              button.setAttribute('aria-expanded', 'true');
+              button.setAttribute('aria-busy', 'true');
+              const showWaiting = () => {
+                button.title = `Waiting to load ${label}`;
+                loadingStatus.textContent = 'Waiting to load image; retrying...';
+              };
+              state.view = {
+                finish() {
+                  image = state.image;
+                  watchVisibleImage(image);
+                  button.replaceChildren(image);
+                  button.removeAttribute('aria-busy');
+                  loadingStatus.textContent = '';
+                  updateImage(true);
+                },
+                unavailable() {
+                  expanded = false;
+                  button.replaceChildren(image);
+                  button.classList.remove('loading');
+                  button.removeAttribute('aria-busy');
+                  updateImage(true);
+                  button.title = `Original ${label} unavailable`;
+                  loadingStatus.textContent = `Original ${label} unavailable`;
+                },
+                waiting: showWaiting
+              };
+              if (state.waiting) showWaiting();
+              else {
+                button.title = `Cancel loading ${label}`;
+                loadingStatus.textContent = 'Loading image...';
+              }
+              if (start) {
+                state.image.addEventListener('load', () => {
+                  if (loadingAttachments.get(key) !== state) return;
+                  loadingAttachments.delete(key);
+                  if (state.view) state.view.finish();
+                });
+                state.image.addEventListener('error', attachmentImageRetry(
+                  state.image, () => loadingAttachments.get(key) === state,
+                  reason => {
+                    if (reason === 'invalid') invalidAttachmentImages.add(`${attachment[3]}:image`);
+                    expandedAttachments.delete(key);
+                    loadingAttachments.delete(key);
+                    if (state.view) state.view.unavailable();
+                  },
+                  () => {
+                    state.waiting = true;
+                    if (state.view) state.view.waiting();
+                  }));
+                state.image.src = attachmentUrl(attachment[3], 'image', label);
+              }
+            }
             button.addEventListener('click', () => {
-              const current = ++request;
               expanded = !expanded;
-              if (expanded) expandedAttachments.add(key);
-              else expandedAttachments.delete(key);
-              if (!expanded) {
-                button.classList.remove('loading');
-                updateImage();
+              if (expanded && invalidAttachmentImages.has(`${attachment[3]}:image`)) {
+                expanded = false;
+                button.title = `Original ${label} unavailable`;
+                loadingStatus.textContent = `Original ${label} unavailable`;
                 return;
               }
-              // Keep the preview visible, dimmed, until the original has fully arrived;
-              // switching sources earlier shows a half-loaded image on slow mesh links.
-              button.classList.add('loading');
-              button.setAttribute('aria-busy', 'true');
-              const full = new Image();
-              const finish = () => {
-                if (current !== request) return;
+              if (expanded) {
+                expandedAttachments.add(key);
+                loadOriginal();
+              } else {
+                expandedAttachments.delete(key);
+                const state = loadingAttachments.get(key);
+                loadingAttachments.delete(key);
+                if (state) {
+                  state.image.removeAttribute('src');
+                  button.replaceChildren(image);
+                }
                 button.classList.remove('loading');
                 button.removeAttribute('aria-busy');
+                loadingStatus.textContent = '';
                 updateImage();
-              };
-              full.addEventListener('load', finish);
-              full.addEventListener('error', finish);
-              full.src = attachmentUrl(attachment[3], 'image', label);
+              }
             });
-            parent.append(button);
+            if (loadingAttachments.has(key)) loadOriginal();
+            container.append(button);
+            if (sizeInfo !== undefined) {
+              const sizes = [];
+              const previewSize = formatAttachmentSize(sizeInfo.previewSize);
+              const originalSize = formatAttachmentSize(sizeInfo.size);
+              if (previewSize !== null) sizes.push(`preview: ${previewSize}`);
+              if (originalSize !== null) sizes.push(`original: ${originalSize}`);
+              if (sizes.length !== 0) {
+                const caption = document.createElement('span');
+                caption.className = 'attachment-caption';
+                caption.textContent = sizes.join(' · ');
+                container.append(caption);
+              }
+            }
+            container.append(loadingStatus);
+            parent.append(container);
           } else {
             const link = document.createElement('a');
             link.href = attachmentUrl(attachment[3], '', label);
             link.download = label;
-            link.textContent = label;
+            const size = formatAttachmentSize(sizeInfo?.size);
+            link.textContent = size === null ? label : `${label} (${size})`;
+            const downloadState = attachmentDownloads.get(link.href);
+            if (downloadState) {
+              downloadState.links.set(link, link.textContent);
+              showDownloadState(link, downloadState);
+            }
+            link.addEventListener('click', event => {
+              event.preventDefault();
+              void downloadAttachment(link, label);
+            });
             parent.append(link);
           }
         } else if (token.startsWith('**') && token.endsWith('**')) {
@@ -1379,10 +1638,11 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       }
     }
 
-    function renderMarkdown(source, messageId = '') {
+    function renderMarkdown(source, messageId = '', attachments = []) {
       const fragment = document.createDocumentFragment();
       const lines = source.replace(/\r\n?/g, '\n').split('\n');
-      const imageState = { messageId, index: 0 };
+      const attachmentSizes = new Map(attachments.map((attachment) => [attachment.id, attachment]));
+      const imageState = { messageId, index: 0, attachmentSizes };
       let paragraph = null;
       let list = null;
 
@@ -1430,6 +1690,9 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     }
 
     function renderMessages(messages) {
+      attachmentRenderGeneration++;
+      for (const state of loadingAttachments.values()) state.view = null;
+      for (const state of attachmentDownloads.values()) state.links.clear();
       messageList.replaceChildren();
       emptyState.hidden = messages.length !== 0;
 
@@ -1459,7 +1722,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
 
         const text = document.createElement('div');
         text.className = 'message-text';
-        text.append(renderMarkdown(message.m, message.i));
+        text.append(renderMarkdown(message.m, message.i, message.a));
         article.append(meta, text);
         if (adminAuthenticated) {
           const actions = document.createElement('div');
@@ -1776,6 +2039,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         }
         const revisionChanged = boardRevision !== null &&
           (data.r !== boardRevision || data.b !== boardBootId);
+        if (revisionChanged) invalidAttachmentImages.clear();
         if (revisionChanged && data.f && mode !== 'full' && mode !== 'search') {
           refreshInProgress = false;
           updateLoadMoreState();
