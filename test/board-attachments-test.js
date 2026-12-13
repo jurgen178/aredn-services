@@ -4,6 +4,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'BoardPage.h'), 'utf8');
+const adminControls = source.match(/<div id="adminControls"[^>]*hidden[^>]*>([\s\S]*?)<\/div>/);
+assert.ok(adminControls && /id="exportButton"/.test(adminControls[1]),
+  'the export button is inside the initially hidden admin controls');
 const fullScript = source.match(/<script>([\s\S]*?)<\/script>/)[1];
 const startup = fullScript.lastIndexOf('    refreshAdminState();');
 assert.ok(startup > 0, 'board startup exists');
@@ -65,9 +68,11 @@ async function main() {
   let decodeFailure = false;
   const loaders = [];
   const timers = [];
+  let nextTimerId = 0;
   const probeTimeouts = [];
   const body = makeElement('body');
   const revokedUrls = [];
+  const downloadBlobs = [];
   const context = vm.createContext({
     document: {
       getElementById: element,
@@ -80,10 +85,14 @@ async function main() {
       confirm: () => confirmResize,
       setTimeout(fn, ms) {
         if (ms === 8000) { probeTimeouts.push(fn); return 0; }
+        fn.timerId = ++nextTimerId;
         timers.push(fn);
-        return timers.length;
+        return fn.timerId;
       },
-      clearTimeout() {}
+      clearTimeout(id) {
+        const index = timers.findIndex(timer => timer.timerId === id);
+        if (index >= 0) timers.splice(index, 1);
+      }
     },
     AbortController,
     Image: function () { const image = makeElement('img'); loaders.push(image); return image; },
@@ -100,17 +109,53 @@ async function main() {
       return { ok: true, status: 201, json: async () => ({ uploaded: true }) };
     },
     console, Blob, Uint8Array, TextEncoder, URLSearchParams, Date, Math,
-    URL: { createObjectURL: () => 'blob:download', revokeObjectURL: url => revokedUrls.push(url) },
+    URL: {
+      createObjectURL: blob => { downloadBlobs.push(blob); return 'blob:download'; },
+      revokeObjectURL: url => revokedUrls.push(url)
+    },
     Event: class { constructor(type) { this.type = type; } },
     performance: { now: () => 0 }
   });
   vm.runInContext(script, context);
   const run = text => vm.runInContext(text, context);
+  run('setAdminState(true)');
+  assert.equal(element('adminControls').hidden, false, 'sign-in shows the export controls');
+  run('setAdminState(false)');
+  assert.equal(element('adminControls').hidden, true, 'sign-out hides the export controls');
   await run('refreshAttachmentAvailability()');
   assert.equal(element('attachmentControls').hidden, true, 'no card hides attachment controls');
   mounted = true;
   await run('refreshAttachmentAvailability()');
   assert.equal(element('attachmentControls').hidden, false);
+  assert.equal(element('emptyState').textContent, 'Loading messages...',
+    'the page does not claim the board is empty before its first successful read');
+
+  let boardReadAttempts = 0;
+  overrideFetch = async url => {
+    if (!url.includes('/messages?')) throw new Error(`unexpected request: ${url}`);
+    if (++boardReadAttempts === 1)
+      return { ok: false, status: 503, json: async () => ({ error: 'board_busy' }) };
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        r: 1, b: 'test-boot', f: false, v: true, s: 'client', e: 1796939062,
+        p: [], h: false, c: 0, u: 0, z: 100
+      })
+    };
+  };
+  const pendingBoardRead = run('refreshMessages("full")');
+  await new Promise(setImmediate);
+  assert.equal(boardReadAttempts, 1);
+  assert.match(element('feedInfo').textContent, /board is busy; waiting/i);
+  assert.match(element('emptyState').textContent, /board is busy; waiting/i);
+  assert.doesNotMatch(element('emptyState').textContent, /no messages yet/i);
+  assert.equal(timers.length, 1, 'a busy first board read remains pending for retry');
+  timers.pop()();
+  await pendingBoardRead;
+  assert.equal(boardReadAttempts, 2);
+  assert.equal(element('emptyState').textContent, 'No messages yet. Post the first one.',
+    'the empty message appears only after a successful response confirms zero messages');
+  overrideFetch = null;
 
   const input = element('attachmentFiles');
   input.files = [{ name: 'photo.png', type: 'image/png', size: 2 * 1024 * 1024 }];
@@ -132,6 +177,7 @@ async function main() {
   const fragment = run(`renderMarkdown("![photo](attachment:${id})", 1)`);
   const button = fragment.children[0].children[0].children[0];
   assert.equal(button.tag, 'button');
+  assert.equal(button.title, "Expand 'photo'");
   assert.match(button.children[0].src, /preview=1/);
   assert.equal(new URL(button.children[0].src, 'http://localhost').searchParams.get('name'),
     'photo-preview.jpg');
@@ -140,6 +186,7 @@ async function main() {
   const loadingStatus = fragment.children[0].children[0].children[1];
   assert.equal(loadingStatus.role, 'status');
   button.handlers.click();
+  assert.equal(button.title, "Cancel loading 'photo'");
   assert.equal(button.children[0], loaders[0], 'the loading original is visible immediately');
   assert.match(button.children[0].src, /image=1/);
   assert.equal(button['aria-expanded'], 'true');
@@ -150,6 +197,7 @@ async function main() {
   assert.match(loaders[0].src, /image=1/);
   assert.equal(new URL(loaders[0].src, 'http://localhost').searchParams.get('name'), 'photo');
   loaders[0].handlers.load();
+  assert.equal(button.title, "Collapse 'photo'");
   assert.match(button.children[0].src, /image=1/);
   assert.equal(new URL(button.children[0].src, 'http://localhost').searchParams.get('name'), 'photo');
   assert.equal(button['aria-expanded'], 'true');
@@ -242,6 +290,8 @@ async function main() {
   assert.match(collapsed.children[0].src, /preview=1/, 'collapsed state survives refresh');
   const fileFragment = run(`renderMarkdown("[notes.pdf](attachment:${id})")`);
   const fileLink = fileFragment.children[0].children[0];
+  const fileCancel = fileFragment.children[0].children[1];
+  assert.equal(fileCancel.hidden, true);
   assert.equal(fileLink.tag, 'a');
   assert.match(fileLink.href, /\/attachments\/file\?id=/);
   assert.equal(fileLink.download, 'notes.pdf');
@@ -286,6 +336,7 @@ async function main() {
   overrideFetch = async () => ({ status: 503, text: async () => 'SD storage busy' });
   const fullWrites = fullImage.srcWrites;
   await fullImage.handlers.error();
+  assert.equal(expanding.title, "Waiting to load 'retry'");
   assert.equal(expanding['aria-busy'], 'true');
   assert.match(expanding.className, /\bloading\b/);
   assert.equal(expandingContainer.children[1].textContent, 'Waiting to load image; retrying...');
@@ -323,7 +374,8 @@ async function main() {
   assert.doesNotMatch(unavailableButton.className, /\bloading\b/);
   assert.equal(unavailableButton['aria-expanded'], 'false');
   assert.match(unavailableButton.children[0].src, /preview=1/, 'unavailable original restores the preview');
-  assert.equal(unavailableContainer.children[1].textContent, 'Original missing unavailable');
+  assert.equal(unavailableButton.title, "Original 'missing' unavailable");
+  assert.equal(unavailableContainer.children[1].textContent, "Original 'missing' unavailable");
 
   const message = `[{ i: 18, t: 0, u: 'N0CALL', m: '![refresh](attachment:${id})', p: 'green',
     a: [{ id: '${id}', size: 2000000, previewSize: 256 }] }]`;
@@ -371,30 +423,187 @@ async function main() {
     ? { ok: false, status: 503, text: async () => 'SD storage busy' }
     : { ok: true, blob: async () => new Blob(['file']) };
   context.downloadLink = fileLink;
-  const downloading = run(`downloadAttachment(downloadLink, 'notes.pdf')`);
+  context.downloadCancel = fileCancel;
+  const downloading = run(`downloadAttachment(downloadLink, 'notes.pdf', downloadCancel)`);
   await new Promise(setImmediate);
   assert.match(fileLink.textContent, /waiting to download/);
   run(`renderMessages([{ i: 18, t: 0, u: 'N0CALL',
     m: '[notes.pdf](attachment:${id})', p: 'green' }])`);
   const refreshedLink = element('messageList').children[0].children[1].children[0].children[0].children[0];
+  const refreshedCancel = element('messageList').children[0].children[1].children[0].children[0].children[1];
   assert.match(refreshedLink.textContent, /waiting to download/);
   assert.equal(refreshedLink['aria-busy'], 'true');
+  assert.equal(refreshedCancel.hidden, false);
   context.downloadLink = refreshedLink;
-  await run(`downloadAttachment(downloadLink, 'notes.pdf')`);
+  context.downloadCancel = refreshedCancel;
+  await run(`downloadAttachment(downloadLink, 'notes.pdf', downloadCancel)`);
   assert.equal(downloadAttempts, 1, 'rerendered link cannot start a second download');
   timers.shift()();
   await downloading;
   assert.equal(downloadAttempts, 2);
   assert.equal(refreshedLink['aria-busy'], undefined);
+  assert.equal(refreshedCancel.hidden, true);
   assert.equal(refreshedLink.textContent, 'notes.pdf');
   assert.equal(body.children.at(-1).download, 'notes.pdf');
   assert.equal(body.children.at(-1).clicked, true);
   timers.shift()();
   assert.deepEqual(revokedUrls, ['blob:download']);
   overrideFetch = async () => ({ ok: false, status: 404 });
-  await run(`downloadAttachment(downloadLink, 'notes.pdf')`);
+  await run(`downloadAttachment(downloadLink, 'notes.pdf', downloadCancel)`);
   assert.match(refreshedLink.textContent, /download failed: 404/);
   assert.equal(timers.length, 0, 'missing files do not retry indefinitely');
+
+  const firstChunk = new Uint8Array(2500000).fill(17);
+  const secondChunk = new Uint8Array(2500000).fill(42);
+  let releaseChunk;
+  const chunkReady = new Promise(resolve => { releaseChunk = resolve; });
+  let reads = 0;
+  overrideFetch = async () => ({
+    ok: true, headers: new Headers({ 'Content-Length': '5000000', 'Content-Type': 'application/octet-stream' }),
+    body: { getReader: () => ({ async read() {
+      reads++;
+      if (reads === 1) return { done: false, value: firstChunk };
+      if (reads === 2) { await chunkReady; return { done: false, value: secondChunk }; }
+      return { done: true };
+    } }) }
+  });
+  const largeDownload = run(`downloadAttachment(downloadLink, 'notes.pdf', downloadCancel)`);
+  assert.match(refreshedLink.textContent, /starting download/);
+  await new Promise(setImmediate);
+  assert.match(refreshedLink.textContent, /50 %/);
+  run(`renderMessages([{ i: 18, t: 0, u: 'N0CALL',
+    m: '[notes.pdf](attachment:${id})', p: 'green' }])`);
+  const progressLink = element('messageList').children[0].children[1].children[0].children[0].children[0];
+  const progressCancel = element('messageList').children[0].children[1].children[0].children[0].children[1];
+  assert.match(progressLink.textContent, /50 %/, 'progress survives a message refresh');
+  context.downloadLink = progressLink;
+  context.downloadCancel = progressCancel;
+  await run(`downloadAttachment(downloadLink, 'notes.pdf', downloadCancel)`);
+  assert.equal(reads, 2, 'a repeated click does not start another transfer');
+  releaseChunk();
+  await largeDownload;
+  assert.equal(progressLink.textContent, 'notes.pdf');
+  assert.equal(progressLink['aria-busy'], undefined);
+  const largeBlob = downloadBlobs.at(-1);
+  assert.equal(largeBlob.size, 5000000);
+  assert.equal(largeBlob.type, 'application/octet-stream');
+  assert.deepEqual(new Uint8Array(await largeBlob.arrayBuffer()),
+    new Uint8Array(await new Blob([firstChunk, secondChunk]).arrayBuffer()));
+  timers.shift()();
+
+  let releaseUnknown;
+  const unknownReady = new Promise(resolve => { releaseUnknown = resolve; });
+  let unknownReads = 0;
+  overrideFetch = async () => ({
+    ok: true, headers: new Headers(),
+    body: { getReader: () => ({ async read() {
+      if (++unknownReads === 1) return { done: false, value: new Uint8Array([1, 2, 3]) };
+      await unknownReady;
+      return { done: true };
+    } }) }
+  });
+  const unknownDownload = run(`downloadAttachment(downloadLink, 'notes.pdf', downloadCancel)`);
+  await new Promise(setImmediate);
+  assert.match(progressLink.textContent, /3 B downloaded/);
+  releaseUnknown();
+  await unknownDownload;
+  assert.equal(downloadBlobs.at(-1).size, 3);
+  assert.equal(progressLink.textContent, 'notes.pdf');
+  timers.shift()();
+
+  let retryReads = 0;
+  let streamAttempts = 0;
+  overrideFetch = async () => {
+    streamAttempts++;
+    return {
+      ok: true, headers: new Headers(),
+      body: { getReader: () => ({ async read() {
+        if (streamAttempts === 1) {
+          if (++retryReads === 1) return { done: false, value: new Uint8Array([99]) };
+          throw new Error('transfer interrupted');
+        }
+        return ++retryReads === 3
+          ? { done: false, value: new Uint8Array([1, 2]) } : { done: true };
+      } }) }
+    };
+  };
+  const interruptedDownload = run(`downloadAttachment(downloadLink, 'notes.pdf', downloadCancel)`);
+  await new Promise(setImmediate);
+  assert.match(progressLink.textContent, /waiting to download/);
+  timers.shift()();
+  await interruptedDownload;
+  assert.equal(streamAttempts, 2);
+  assert.deepEqual([...new Uint8Array(await downloadBlobs.at(-1).arrayBuffer())], [1, 2],
+    'a retry discards the interrupted transfer instead of saving partial bytes');
+  assert.equal(progressLink.textContent, 'notes.pdf');
+  timers.shift()();
+
+  const blobsBeforeCancel = downloadBlobs.length;
+  let cancelledSignal;
+  overrideFetch = async (url, options) => {
+    cancelledSignal = options.signal;
+    let read = 0;
+    return {
+      ok: true, headers: new Headers({ 'Content-Length': '100' }),
+      body: { getReader: () => ({ read() {
+        if (++read === 1) return Promise.resolve({ done: false, value: new Uint8Array(10) });
+        return new Promise((resolve, reject) => {
+          options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+      } }) }
+    };
+  };
+  const cancelledDownload = run(`downloadAttachment(downloadLink, 'notes.pdf', downloadCancel)`);
+  await new Promise(setImmediate);
+  assert.match(progressLink.textContent, /10 %/);
+  assert.equal(progressCancel.hidden, false);
+  run(`renderMessages([{ i: 18, t: 0, u: 'N0CALL',
+    m: '[notes.pdf](attachment:${id})', p: 'green' }])`);
+  const cancelLink = element('messageList').children[0].children[1].children[0].children[0].children[0];
+  const cancelButton = element('messageList').children[0].children[1].children[0].children[0].children[1];
+  assert.equal(cancelButton.hidden, false, 'cancel remains available after refresh');
+  cancelButton.handlers.click();
+  await cancelledDownload;
+  assert.equal(cancelledSignal.aborted, true);
+  assert.equal(cancelButton.hidden, true);
+  assert.equal(cancelLink.textContent, 'notes.pdf');
+  assert.equal(cancelLink['aria-busy'], undefined);
+  assert.equal(downloadBlobs.length, blobsBeforeCancel, 'cancel does not save partial data');
+  assert.equal(timers.length, 0, 'cancel does not schedule a retry');
+
+  context.downloadLink = cancelLink;
+  context.downloadCancel = cancelButton;
+  overrideFetch = (url, options) => new Promise((resolve, reject) => {
+    options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+  });
+  const cancelledStart = run(`downloadAttachment(downloadLink, 'notes.pdf', downloadCancel)`);
+  assert.match(cancelLink.textContent, /starting download/);
+  cancelButton.handlers.click();
+  await cancelledStart;
+  assert.equal(cancelButton.hidden, true);
+  assert.equal(cancelLink.textContent, 'notes.pdf');
+  assert.equal(timers.length, 0, 'cancelling before headers does not schedule a retry');
+
+  let downloadBusyAttempts = 0;
+  overrideFetch = async () => {
+    downloadBusyAttempts++;
+    return { ok: false, status: 503, text: async () => 'SD storage busy' };
+  };
+  const cancelledRetry = run(`downloadAttachment(downloadLink, 'notes.pdf', downloadCancel)`);
+  await new Promise(setImmediate);
+  assert.match(cancelLink.textContent, /waiting to download/);
+  assert.equal(timers.length, 1);
+  cancelButton.handlers.click();
+  await cancelledRetry;
+  assert.equal(timers.length, 0, 'cancel clears the pending retry timer');
+  assert.equal(downloadBusyAttempts, 1);
+  assert.equal(cancelButton.hidden, true);
+  assert.equal(cancelLink.textContent, 'notes.pdf');
+
+  overrideFetch = async () => ({ ok: true, blob: async () => new Blob(['fresh']) });
+  await run(`downloadAttachment(downloadLink, 'notes.pdf', downloadCancel)`);
+  assert.equal(await downloadBlobs.at(-1).text(), 'fresh', 'a download can be restarted after cancellation');
+  timers.shift()();
   overrideFetch = null;
 
   await row.children[2].handlers.click();
@@ -483,6 +692,120 @@ async function main() {
   await assert.rejects(run('uploadAttachments()'), /Upload status unknown/);
   await run('uploadAttachments()');
   assert.equal(run('selectedAttachments[0].dataUploaded'), true);
+
+  run(`selectedAttachments = [{
+    id: 'cccccccccccccccccccccccccccccccc', name: 'busy-status.txt',
+    file: new Blob(['abc']), preview: null, image: false,
+    dataUploaded: false, dataUploadedUncertain: true
+  }]`);
+  let busyStatusAttempts = 0;
+  overrideFetch = async url => {
+    if (url.includes('/upload?')) return { ok: false, status: 409 };
+    if (url.includes('/staged?')) {
+      if (++busyStatusAttempts === 1)
+        return { ok: false, status: 503, json: async () => ({ error: 'board_busy' }) };
+      return { ok: true, status: 200, json: async () => ({ size: 3 }) };
+    }
+    throw new Error(`unexpected request: ${url}`);
+  };
+  const pendingBusyStatusCheck = run('uploadAttachments()');
+  await new Promise(setImmediate);
+  assert.equal(busyStatusAttempts, 1);
+  assert.equal(timers.length, 1, 'a busy staged-status response schedules a retry');
+  timers.pop()();
+  await pendingBusyStatusCheck;
+  assert.equal(busyStatusAttempts, 2, 'the staged-status request retries after contention');
+  assert.equal(run('selectedAttachments[0].dataUploaded'), true);
+  assert.equal(run('selectedAttachments[0].dataUploadedUncertain'), false);
+
+  run('selectedAttachments[0].dataUploaded = false; ' +
+      'selectedAttachments[0].dataUploadedUncertain = true');
+  let exhaustedStatusAttempts = 0;
+  overrideFetch = async url => {
+    if (url.includes('/upload?')) return { ok: false, status: 409 };
+    if (url.includes('/staged?')) {
+      exhaustedStatusAttempts++;
+      return { ok: false, status: 503, json: async () => ({ error: 'board_busy' }) };
+    }
+    throw new Error(`unexpected request: ${url}`);
+  };
+  const pendingExhaustedStatusCheck = run('uploadAttachments()');
+  for (let retry = 0; retry < 8; retry++) {
+    await new Promise(setImmediate);
+    assert.equal(timers.length, 1, 'staged status continues waiting while the card is busy');
+    timers.pop()();
+  }
+  await assert.rejects(pendingExhaustedStatusCheck, /SD storage is still busy/,
+    'a busy status probe reports contention only after its retries');
+  assert.equal(exhaustedStatusAttempts, 9);
+
+  run(`selectedAttachments = [{
+    id: 'dddddddddddddddddddddddddddddddd', name: 'remove.txt',
+    file: new Blob(['abc']), preview: null, image: false, dataUploaded: true
+  }]`);
+  run('renderAttachmentSelection()');
+  let busyDeleteAttempts = 0;
+  overrideFetch = async () => {
+    if (++busyDeleteAttempts === 1)
+      return { ok: false, status: 503, json: async () => ({ error: 'board_busy' }) };
+    return { ok: true, status: 200 };
+  };
+  const pendingBusyDelete = element('attachmentList').children[0].children[1].handlers.click();
+  await new Promise(setImmediate);
+  assert.equal(busyDeleteAttempts, 1);
+  assert.equal(timers.length, 1, 'a busy staged-delete response schedules a retry');
+  timers.pop()();
+  await pendingBusyDelete;
+  assert.equal(busyDeleteAttempts, 2, 'the staged delete retries after contention');
+
+  let exhaustedDeleteAttempts = 0;
+  overrideFetch = async () => {
+    exhaustedDeleteAttempts++;
+    return { ok: false, status: 503, json: async () => ({ error: 'board_busy' }) };
+  };
+  const pendingExhaustedDelete = run(`discardStagedAttachments([{
+    id: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', dataUploaded: true
+  }])`);
+  for (let retry = 0; retry < 8; retry++) {
+    await new Promise(setImmediate);
+    assert.equal(timers.length, 1, 'staged cleanup keeps waiting while the card is busy');
+    timers.pop()();
+  }
+  await pendingExhaustedDelete;
+  assert.equal(exhaustedDeleteAttempts, 9);
+  assert.match(element('adminStatus').textContent, /cleaned up on restart/,
+    'cleanup reports failure only after busy retries are exhausted');
+
+  overrideFetch = null;
+
+  run(`selectedAttachments = [{
+    id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', name: 'busy.txt',
+    file: new Blob(['abc']), preview: null, image: false
+  }]`);
+  let busyAttempts = 0;
+  overrideFetch = async () => ++busyAttempts === 1
+    ? { ok: false, status: 503, json: async () => ({ error: 'upload_busy' }) }
+    : { ok: true, status: 201, json: async () => ({ uploaded: true }) };
+  const busyUpload = run('uploadAttachments()');
+  await new Promise(setImmediate);
+  assert.equal(busyAttempts, 1);
+  assert.equal(timers.length, 1, 'a busy response schedules a retry');
+  timers.shift()();
+  await busyUpload;
+  assert.equal(busyAttempts, 2, 'the upload retries after transient SD contention');
+  assert.equal(run('selectedAttachments[0].dataUploaded'), true);
+  run('selectedAttachments[0].dataUploaded = false');
+  overrideFetch = async () => ({
+    ok: false, status: 503, json: async () => ({ error: 'upload_busy' })
+  });
+  const exhaustedBusyUpload = run('uploadAttachments()');
+  for (let retry = 0; retry < 8; retry++) {
+    await new Promise(setImmediate);
+    assert.equal(timers.length, 1);
+    timers.shift()();
+  }
+  await assert.rejects(exhaustedBusyUpload, /Upload failed: upload_busy/,
+    'busy retries stop after a bounded wait');
   overrideFetch = null;
 
   run('selectedAttachments = []');

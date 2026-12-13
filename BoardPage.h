@@ -282,8 +282,6 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
 
     .section-head.feed-head { flex-wrap: wrap; }
     .feed-title { display: flex; align-items: center; gap: 12px; }
-    .board-actions { display: flex; gap: 8px; margin-left: auto; }
-
     .board-action-button {
       display: inline-flex;
       align-items: center;
@@ -391,6 +389,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     .attachment-loading-status:not(:empty) { margin-top: 3px; }
     .attachment-caption { margin-top: 3px; color: var(--muted); font-size: 0.85em; }
     .attachment-unavailable { color: #8a8f98; font-style: italic; }
+    .attachment-download-cancel { margin-left: 8px; padding: 3px 8px; font-size: 0.8em; }
 
     .message-admin-actions {
       display: flex;
@@ -675,9 +674,6 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           <span class="section-mark">02</span>
           <h2 id="boardTitle">Latest messages</h2>
         </div>
-        <div class="board-actions">
-          <a id="exportButton" class="board-action-button" href="/msg-board/api/messages/export.json" download="aredn-messages.json" title="Download all stored messages as JSON">Export Messages</a>
-        </div>
       </div>
       <p id="feedInfo" class="feed-info" aria-live="polite">Loading messages</p>
       <form id="searchForm" class="message-search">
@@ -693,7 +689,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       </form>
       <div id="messageList" class="message-list" aria-live="polite"></div>
       <button id="loadMoreButton" class="board-action-button" type="button" hidden>Load more</button>
-      <p id="emptyState" class="empty-state" hidden>No messages yet. Post the first one.</p>
+      <p id="emptyState" class="empty-state" hidden>Loading messages...</p>
     </section>
 
     <section class="admin-panel" aria-labelledby="adminTitle">
@@ -709,6 +705,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       <p class="admin-note">For authorized operators. Ask the local deployment contact for access. Login helps prevent unintended changes.</p>
       <div id="adminControls" class="admin-controls" hidden>
         <button id="resetButton" type="button">Reset all messages</button>
+        <button id="exportButton" class="admin-secondary" type="button" title="Download all stored messages as JSON">Export Messages</button>
         <button id="importButton" class="admin-secondary" type="button">Import Messages</button>
         <button id="formatButton" class="admin-secondary" type="button">Format FFat</button>
         <input id="importFile" type="file" accept="application/json,.json" hidden>
@@ -785,6 +782,9 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     let clockEpochMs = 0;
     let clockReceivedAt = 0;
     let loadedMessages = [];
+    let boardMessagesLoaded = false;
+    let boardReadBusy = false;
+    let boardMessageCount = null;
     let latestMessageId = 0;
     let oldestMessageId = 0;
     let moreMessagesAvailable = false;
@@ -807,6 +807,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     const invalidAttachmentImages = new Set();
     const MAX_ATTACHMENT_SIZE = 6000000;
     const MAX_ATTACHMENTS = 4;
+    const ATTACHMENT_BUSY_RETRY_DELAYS = [250, 500, 1000, 2000, 4000, 4000, 4000, 4000];
     let editDialogResolve = null;
     const POLL_INTERVAL_MS = 30000;
     const POLL_JITTER_MS = 3000;
@@ -1017,6 +1018,27 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         (name ? `&name=${encodeURIComponent(name)}` : '');
     }
 
+    async function fetchStagedAttachment(id, options) {
+      const { part, ...fetchOptions } = options;
+      for (let retry = 0; ; retry++) {
+        const response = await fetch(`${API_BASE}/attachments/staged?id=${id}` +
+          (part ? `&part=${part}` : ''), fetchOptions);
+        if (response.status !== 503) return { response, busy: false };
+        const detail = await response.json().catch(() => ({}));
+        if (detail.error !== 'board_busy') return { response, busy: false };
+        if (retry >= ATTACHMENT_BUSY_RETRY_DELAYS.length) return { response, busy: true };
+        await new Promise(resolve =>
+          window.setTimeout(resolve, ATTACHMENT_BUSY_RETRY_DELAYS[retry]));
+      }
+    }
+
+    async function deleteStagedAttachment(id) {
+      const { response, busy } = await fetchStagedAttachment(id, { method: 'DELETE' });
+      if (!response.ok) {
+        throw new Error(busy ? 'SD storage is still busy' : 'Could not discard staged attachment');
+      }
+    }
+
     function formatAttachmentSize(bytes) {
       if (!Number.isSafeInteger(bytes) || bytes < 0) return null;
       if (bytes < 1000) return `${bytes} B`;
@@ -1066,9 +1088,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           if (attachment.dataUploaded || attachment.previewUploaded ||
               attachment.dataUploadedUncertain || attachment.previewUploadedUncertain) {
             try {
-              const response = await fetch(`${API_BASE}/attachments/staged?id=${attachment.id}`,
-                { method: 'DELETE' });
-              if (!response.ok) throw new Error('Could not discard staged attachment');
+              await deleteStagedAttachment(attachment.id);
             } catch (error) {
               setFormStatus('Could not remove the temporary attachment; it will be cleaned up on restart.', true);
             }
@@ -1163,27 +1183,37 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           if (!blob || attachment[flag]) continue;
           progress(`Uploading ${attachment.name}${part === 'preview' ? ' preview' : ''}...`);
           let response;
-          try {
-            response = await fetch(
-              `${API_BASE}/attachments/upload?id=${attachment.id}&part=${part}`,
-              { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
-          } catch (error) {
-            attachment[`${flag}Uncertain`] = true;
-            throw new Error('Upload status unknown. Retry to check the stored file.');
-          }
-          if (response.status === 409 && attachment[`${flag}Uncertain`]) {
-            const check = await fetch(`${API_BASE}/attachments/staged?id=${attachment.id}&part=${part}`,
-              { cache: 'no-store' });
-            if (check.ok && (await check.json()).size === blob.size) {
-              attachment[flag] = true;
-              attachment[`${flag}Uncertain`] = false;
-              continue;
+          for (let retry = 0; ; retry++) {
+            try {
+              response = await fetch(
+                `${API_BASE}/attachments/upload?id=${attachment.id}&part=${part}`,
+                { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
+            } catch (error) {
+              attachment[`${flag}Uncertain`] = true;
+              throw new Error('Upload status unknown. Retry to check the stored file.');
             }
-          }
-          if (!response.ok) {
+            if (response.ok) break;
+            if (response.status === 409 && attachment[`${flag}Uncertain`]) {
+              const { response: check, busy } = await fetchStagedAttachment(
+                attachment.id, { method: 'GET', part, cache: 'no-store' });
+              if (check.ok && (await check.json()).size === blob.size) {
+                attachment[flag] = true;
+                attachment[`${flag}Uncertain`] = false;
+                break;
+              }
+              if (busy) {
+                throw new Error('SD storage is still busy. Retry to check the stored file.');
+              }
+            }
             const detail = await response.json().catch(() => ({}));
-            throw new Error(`Upload failed: ${detail.error || response.status}`);
+            if (detail.error !== 'upload_busy' || retry >= ATTACHMENT_BUSY_RETRY_DELAYS.length) {
+              throw new Error(`Upload failed: ${detail.error || response.status}`);
+            }
+            progress(`SD storage is busy; retrying ${attachment.name}...`);
+            await new Promise(resolve =>
+              window.setTimeout(resolve, ATTACHMENT_BUSY_RETRY_DELAYS[retry]));
           }
+          if (attachment[flag]) continue;
           attachment[flag] = true;
           attachment[`${flag}Uncertain`] = false;
         }
@@ -1276,30 +1306,61 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
     }
 
     function showDownloadState(link, state) {
-      const text = state.links.get(link);
+      const { text, cancel } = state.links.get(link);
       link.textContent = text + state.suffix;
+      cancel.hidden = !state.active;
+      cancel.disabled = state.controller.signal.aborted;
       if (state.active) link.setAttribute('aria-busy', 'true');
       else link.removeAttribute('aria-busy');
     }
 
-    async function downloadAttachment(link, label) {
+    async function downloadAttachment(link, label, cancel) {
       const url = link.href;
       if (attachmentDownloads.has(url)) return;
-      const state = { active: true, suffix: '', links: new Map([[link, link.textContent]]) };
+      const controller = new AbortController();
+      const state = { active: true, suffix: '', controller,
+        links: new Map([[link, { text: link.textContent, cancel }]]) };
       attachmentDownloads.set(url, state);
       const update = suffix => {
         state.suffix = suffix;
         for (const element of state.links.keys()) showDownloadState(element, state);
       };
-      update('');
+      update(' (starting download...)');
       let delay = 500;
       try {
         for (;;) {
           let blob;
           try {
-            const response = await fetch(url);
+            const response = await fetch(url, { signal: controller.signal });
+            if (controller.signal.aborted) return;
             if (response.ok) {
-              blob = await response.blob();
+              update(' (downloading...)');
+              if (!response.body || typeof response.body.getReader !== 'function') {
+                blob = await response.blob();
+              } else {
+                const encoding = response.headers.get('Content-Encoding');
+                const total = encoding && encoding.toLowerCase() !== 'identity'
+                  ? 0 : Number(response.headers.get('Content-Length'));
+                const reader = response.body.getReader();
+                const chunks = [];
+                let received = 0;
+                let displayed = '';
+                for (;;) {
+                  const { done, value } = await reader.read();
+                  if (controller.signal.aborted) return;
+                  if (done) break;
+                  chunks.push(value);
+                  received += value.byteLength;
+                  const progress = total > 0
+                    ? `${Math.min(100, Math.floor(received / total * 100))} %`
+                    : `${formatAttachmentSize(received)} downloaded`;
+                  if (progress !== displayed) {
+                    displayed = progress;
+                    update(` (${progress})`);
+                  }
+                }
+                blob = new Blob(chunks, { type: response.headers.get('Content-Type') || '' });
+              }
             } else if (response.status < 500) {
               console.error(`Attachment download failed: HTTP ${response.status}`);
               update(` (download failed: ${response.status})`);
@@ -1315,9 +1376,12 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             if (!response.ok && response.status !== 503)
               console.error(`Attachment download failed: HTTP ${response.status}; retrying`);
           } catch (error) {
+            if (controller.signal.aborted) return;
             console.error('Attachment download interrupted:', error);
           }
+          if (controller.signal.aborted) return;
           if (blob) {
+            update('');
             const objectUrl = URL.createObjectURL(blob);
             const download = document.createElement('a');
             download.href = objectUrl;
@@ -1329,12 +1393,23 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             return;
           }
           update(' (waiting to download...)');
-          await new Promise(resolve => window.setTimeout(resolve, delay + Math.random() * delay * 0.25));
+          await new Promise(resolve => {
+            const onAbort = () => {
+              window.clearTimeout(timer);
+              resolve();
+            };
+            const timer = window.setTimeout(() => {
+              controller.signal.removeEventListener('abort', onAbort);
+              resolve();
+            }, delay + Math.random() * delay * 0.25);
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+          });
+          if (controller.signal.aborted) return;
           delay = Math.min(delay * 2, 10000);
         }
       } finally {
         state.active = false;
-        if (state.suffix === ' (waiting to download...)') state.suffix = '';
+        if (controller.signal.aborted || state.suffix === ' (waiting to download...)') state.suffix = '';
         for (const element of state.links.keys()) showDownloadState(element, state);
         attachmentDownloads.delete(url);
       }
@@ -1463,7 +1538,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             function updateImage(keepSource = false) {
               const showingOriginal = expanded && !loadingAttachments.has(key);
               button.className = showingOriginal ? 'attachment-preview expanded' : 'attachment-preview';
-              button.title = `${expanded ? 'Collapse' : 'Expand'} ${label}`;
+              button.title = `${expanded ? 'Collapse' : 'Expand'} '${label}'`;
               button.setAttribute('aria-expanded', String(showingOriginal));
               image.alt = label;
               if (!keepSource) {
@@ -1481,7 +1556,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
                   }
                   container.replaceWith(unavailablePlaceholder());
                 },
-                () => { visibleImage.alt = `Could not load ${label}; retrying...`; }));
+                () => { visibleImage.alt = `Could not load '${label}'; retrying...`; }));
               visibleImage.addEventListener('load', () => { visibleImage.alt = label; });
             }
             watchVisibleImage(image);
@@ -1501,7 +1576,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
               button.setAttribute('aria-expanded', 'true');
               button.setAttribute('aria-busy', 'true');
               const showWaiting = () => {
-                button.title = `Waiting to load ${label}`;
+                button.title = `Waiting to load '${label}'`;
                 loadingStatus.textContent = 'Waiting to load image; retrying...';
               };
               state.view = {
@@ -1519,14 +1594,14 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
                   button.classList.remove('loading');
                   button.removeAttribute('aria-busy');
                   updateImage(true);
-                  button.title = `Original ${label} unavailable`;
-                  loadingStatus.textContent = `Original ${label} unavailable`;
+                  button.title = `Original '${label}' unavailable`;
+                  loadingStatus.textContent = `Original '${label}' unavailable`;
                 },
                 waiting: showWaiting
               };
               if (state.waiting) showWaiting();
               else {
-                button.title = `Cancel loading ${label}`;
+                button.title = `Cancel loading '${label}'`;
                 loadingStatus.textContent = 'Loading image...';
               }
               if (start) {
@@ -1554,8 +1629,8 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
               expanded = !expanded;
               if (expanded && invalidAttachmentImages.has(`${attachment[3]}:image`)) {
                 expanded = false;
-                button.title = `Original ${label} unavailable`;
-                loadingStatus.textContent = `Original ${label} unavailable`;
+                button.title = `Original '${label}' unavailable`;
+                loadingStatus.textContent = `Original '${label}' unavailable`;
                 return;
               }
               if (expanded) {
@@ -1598,16 +1673,26 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             link.download = label;
             const size = formatAttachmentSize(sizeInfo?.size);
             link.textContent = size === null ? label : `${label} (${size})`;
+            const cancel = document.createElement('button');
+            cancel.type = 'button';
+            cancel.className = 'attachment-download-cancel';
+            cancel.textContent = 'Cancel';
+            cancel.setAttribute('aria-label', `Cancel download of ${label}`);
+            cancel.hidden = true;
+            cancel.addEventListener('click', () => {
+              const state = attachmentDownloads.get(link.href);
+              if (state) state.controller.abort();
+            });
             const downloadState = attachmentDownloads.get(link.href);
             if (downloadState) {
-              downloadState.links.set(link, link.textContent);
+              downloadState.links.set(link, { text: link.textContent, cancel });
               showDownloadState(link, downloadState);
             }
             link.addEventListener('click', event => {
               event.preventDefault();
-              void downloadAttachment(link, label);
+              void downloadAttachment(link, label, cancel);
             });
-            parent.append(link);
+            parent.append(link, cancel);
           }
         } else if (token.startsWith('**') && token.endsWith('**')) {
           const element = document.createElement('strong');
@@ -1694,7 +1779,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
       for (const state of loadingAttachments.values()) state.view = null;
       for (const state of attachmentDownloads.values()) state.links.clear();
       messageList.replaceChildren();
-      emptyState.hidden = messages.length !== 0;
+      updateEmptyState(messages);
 
       for (const message of messages) {
         const article = document.createElement('article');
@@ -1739,6 +1824,20 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           article.append(actions);
         }
         messageList.append(article);
+      }
+    }
+
+    function updateEmptyState(messages) {
+      emptyState.hidden = messages.length !== 0;
+      if (emptyState.hidden) return;
+      if (boardReadBusy) {
+        emptyState.textContent = 'The board is busy; waiting for messages...';
+      } else if (!boardMessagesLoaded) {
+        emptyState.textContent = 'Loading messages...';
+      } else if (boardMessageCount === 0) {
+        emptyState.textContent = 'No messages yet. Post the first one.';
+      } else {
+        emptyState.textContent = 'No messages match the current filters.';
       }
     }
 
@@ -1840,9 +1939,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
         if (!attachment.dataUploaded && !attachment.previewUploaded &&
             !attachment.dataUploadedUncertain && !attachment.previewUploadedUncertain) continue;
         try {
-          const response = await fetch(`${API_BASE}/attachments/staged?id=${attachment.id}`,
-            { method: 'DELETE' });
-          if (!response.ok) throw new Error('Discard failed');
+          await deleteStagedAttachment(attachment.id);
           attachment.dataUploaded = false;
           attachment.previewUploaded = false;
           attachment.dataUploadedUncertain = false;
@@ -2031,12 +2128,20 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
             (searchActive ? `&search=${encodeURIComponent(searchTerm)}` : '') + priorityQuery;
         }
         endpoint += revisionQuery;
-        const response = await fetchBoardReadWhenAvailable(endpoint);
+        const response = await fetchBoardReadWhenAvailable(endpoint, () => {
+          if (requestGeneration !== viewGeneration) return;
+          boardReadBusy = true;
+          feedInfo.textContent = 'The board is busy; waiting for messages...';
+          updateEmptyState(loadedMessages);
+        });
         if (!response.ok) throw new Error('Board unavailable');
         const data = await response.json();
         if (requestGeneration !== viewGeneration) {
           return;
         }
+        boardReadBusy = false;
+        boardMessagesLoaded = true;
+        boardMessageCount = data.c;
         const revisionChanged = boardRevision !== null &&
           (data.r !== boardRevision || data.b !== boardBootId);
         if (revisionChanged) invalidAttachmentImages.clear();
@@ -2071,8 +2176,10 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
           setFormStatus('Your message is now on the board.');
         }
       } catch (error) {
+        boardReadBusy = false;
         setNetworkState(false);
         feedInfo.textContent = 'Could not load messages.';
+        if (!boardMessagesLoaded) updateEmptyState(loadedMessages);
       } finally {
         const followUpRequested = refreshRequested;
         const followUpMode = requestedRefreshMode;
