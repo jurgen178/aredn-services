@@ -6,6 +6,8 @@ An experimental lightweight local web server for the **AREDN (Amateur Radio Emer
 
 <img src="https://github.com/jurgen178/aredn-services/blob/main/doc/msg-board-www.jpg" alt="Message board" width="500">
 
+<img src="https://github.com/jurgen178/aredn-services/blob/main/doc/msg-board-pictures.jpg" alt="Message board" width="500">
+
 ## Features
 
 * The browser polls the message board every 30 seconds by default and requests only messages newer than the latest received ID.
