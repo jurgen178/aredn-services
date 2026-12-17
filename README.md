@@ -15,9 +15,10 @@ An experimental lightweight local web server for the **AREDN (Amateur Radio Emer
 * Messages are stored as validated fixed-size binary records in FFat. JSON is used for import and export.
 * Messages support Green, Orange (warning), and Red (emergency) priorities, with browser-side rendering and filtering.
 * An optional SPI SD card stores message attachments; the text board works without it.
-* All service pages synchronize the device clock from the visiting browser; the message board also periodically corrects clock drift.
+* The service portal, message board, camera, Radio Tools and Mesh Invaders synchronize the device clock from the visiting browser; the message board also periodically corrects clock drift.
 * The camera snapshot is fetched once every 30 seconds by a background task, independently of the number of viewers.
 * Radio Tools provides browser-side Maidenhead locator and radio link-budget calculators without additional ESP32 processing.
+* Morse Playground encodes, plays and practices Morse code locally in the browser, with sound and screen light.
 
 ## System Requirements
 
@@ -102,7 +103,19 @@ The password is stored in ESP32 Preferences and is never returned by the setup A
 
 ## Services
 
-The service portal is available at `/`. The message board is served at `/msg-board`, with its API under `/msg-board/api/`. The camera snapshot page is available at `/camera`. Radio Tools is available at `/tools`, and Mesh Invaders at `/mesh-invaders`.
+The service portal is available at `/`. The message board is served at `/msg-board`, with its API under `/msg-board/api/`. The camera snapshot page is available at `/camera`. Radio Tools is available at `/tools`, Morse Playground at `/morse-playground`, and Mesh Invaders at `/mesh-invaders`.
+
+### Morse Playground
+
+Enter text to see International Morse code and play it at 5–30 WPM using sound, a flashing screen signal, or both. Morse sequences use `·` for a dot and `—` for a dash, distinct from punctuation in the message. The currently transmitted character and its Morse code are highlighted in the existing message and code fields. Editing the message stops playback. Letters A–Z, digits and the punctuation in the reference table are supported; unsupported characters are reported rather than silently omitted. Word boundaries are shown as `/`. Playback stops when the page is hidden. Screen flashes depend on browser timing and are not intended as precision signaling equipment. Each section's light can be switched on or off during playback; disable it if flashing is uncomfortable. Sound applies to all sections; the speed setting controls playback, the paddle keyer and fixed-speed straight-key practice.
+
+Practice recognizing random letters and digits. **Show pattern** optionally displays the Morse sequence and is off by default. To practice sending, choose a character group and **Straight key**: press the on-screen key or Space for a dot or dash. With **Fixed WPM**, a press shorter than two dot lengths at the selected WPM is a dot, otherwise a dash; the page shows the current timing. With **Auto**, start by sending R (`· — ·`); the page keeps measuring until it can distinguish dots and dashes, then starts the exercise. It updates an approximate WPM from the signal lengths as you practice. The estimate excludes thinking time and may be inaccurate during a sudden speed change. The browser remembers the timing mode, but Auto measures again each time the page starts or Auto is selected. Alternatively, choose **Paddle keyer (Iambic A)**: hold the physical key immediately left of X for dots and X for dashes (Y/X on a German keyboard, Z/X on an English keyboard), or hold the on-screen paddles. Hold both to alternate. On touchscreens both paddles can be held at once. With the pointer over a paddle, the left mouse button selects that side and the right button selects the other; hold both to alternate. Browser or OS context-menu behavior can limit right-click use. Focus outside text fields and other controls to use keyboard shortcuts.
+
+Speed, sound, light switches, pattern visibility, character group, key type and timing mode are saved in the browser's local storage. They normally survive reloads and browser restarts, but are specific to the browser and page origin and may be cleared or unavailable in private browsing. Messages and practice results are not saved.
+
+After a three-dot-length pause following a completed signal, the sending exercise automatically checks the character and selects the next one. In Auto mode, a new press after two estimated dot lengths also starts the next character. The last result stays visible while you continue; errors show both the sent and expected patterns. The reference table is available when needed. This is browser-based practice, not a radio transmitter or precision keying device.
+
+The page works without server APIs, external libraries or internet access. For another web server, copy [morse-playground.html](morse-playground.html) as a standalone file; it can also be opened locally in a modern browser. This file is the source for the identical firmware page: after editing it, run `node test\generate-morse-page.js` and commit the regenerated `MorsePlaygroundPage.h`. Run `node test\morse-playground-test.js` to check the page and generated copy.
 
 ### Mesh Invaders
 
@@ -144,7 +157,7 @@ Snapshots larger than the 2,097,152-byte buffer limit are rejected and reported 
 
 ### Radio Tools
 
-The Radio Tools page contains two client-side calculators, in this order:
+The Radio Tools page contains two client-side calculators:
 
 * **Maidenhead Locator** accepts even-length locators from 2 to 12 characters and estimates the distance, initial bearing, and center coordinates between them.
 * **Link Budget Calculator** estimates transmit EIRP, free-space path loss, received signal level, and link margin from frequency, distance, transmit power, antenna gains, feedline losses, and receiver sensitivity.

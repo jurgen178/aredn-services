@@ -27,6 +27,7 @@
 #include "MeshScores.h"
 #include "MeshInvadersPage.h"
 #include "MeshSetupPage.h"
+#include "MorsePlaygroundPage.h"
 #include "ReolinkCamera.h"
 #include "SetupPage.h"
 #include "ServicePage.h"
@@ -3507,6 +3508,19 @@ void registerRoutes()
     cameraPageAccessCount.fetch_add(1, std::memory_order_relaxed);
     AsyncWebServerResponse* response = request->beginResponse_P(
         200, "text/html; charset=utf-8", CAMERA_PAGE);
+    response->addHeader("Cache-Control", "no-cache, must-revalidate");
+    request->send(response);
+  });
+
+  server.on("/morse-playground", HTTP_GET, [](AsyncWebServerRequest* request)
+  {
+    if (request->url() != "/morse-playground")
+    {
+      request->send(404, "text/plain; charset=utf-8", "Not found");
+      return;
+    }
+    AsyncWebServerResponse* response = request->beginResponse_P(
+        200, "text/html; charset=utf-8", MORSE_PLAYGROUND_PAGE);
     response->addHeader("Cache-Control", "no-cache, must-revalidate");
     request->send(response);
   });

@@ -126,6 +126,11 @@ static const char SERVICE_PAGE[] PROGMEM = R"AREDNSERVICE(
         <h2>Radio Tools</h2>
         <p>Calculate Maidenhead locator distances and radio link budgets.</p>
       </a>
+      <a class="service" href="/morse-playground">
+        <span class="service-mark" aria-hidden="true">· −</span>
+        <h2>Morse Playground</h2>
+        <p>Listen, practice, and learn Morse code.</p>
+      </a>
       <a class="service" href="/mesh-invaders">
         <span class="service-mark" aria-hidden="true">I</span>
         <h2>Mesh Invaders</h2>
