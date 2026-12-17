@@ -8,6 +8,7 @@ const html = fs.readFileSync(path.join(root, 'morse-playground.html'), 'utf8');
 const header = fs.readFileSync(path.join(root, 'MorsePlaygroundPage.h'), 'utf8');
 assert.equal(header.split('R"AREDN_MORSE(')[1].split(')AREDN_MORSE";')[0], html,
   'Regenerate MorsePlaygroundPage.h from the standalone HTML');
+assert.match(html, /<option value="auto" selected>Auto<\/option>/, 'Auto is the default timing mode');
 assert.match(fs.readFileSync(path.join(root, 'aredn-services.ino'), 'utf8'), /server\.on\("\/morse-playground", HTTP_GET/);
 assert.match(fs.readFileSync(path.join(root, 'ServicePage.h'), 'utf8'), /href="\/morse-playground"/);
 assert.doesNotMatch(fs.readFileSync(path.join(root, 'ToolsPage.h'), 'utf8'), /href="\/morse-playground"/);
@@ -118,6 +119,7 @@ function createEnvironment({ suspendedAudio = false, timingMode = 'fixed', stora
 async function main() {
   const env = createEnvironment();
   const { element, run } = env;
+  assert.equal(element('auto-speed').textContent, '15 WPM', 'fixed WPM is visible beside the exercise');
   const expectedCodes = {
     A: '.-', B: '-...', C: '-.-.', D: '-..', E: '.', F: '..-.', G: '--.', H: '....', I: '..',
     J: '.---', K: '-.-', L: '.-..', M: '--', N: '-.', O: '---', P: '.--.', Q: '--.-',
@@ -143,17 +145,33 @@ async function main() {
   assert.equal(element('encoded').children[0].className, 'morse-symbols');
   assert.equal(element('encoded').children[1], ' ');
   run("targetCharacter = 'F'; keyed = '..-..'; finishAttempt()");
-  assert.equal(element('last-result').textContent, 'F: Sent [··—··]; expected [··—·]');
-  assert.equal(element('last-result').children[0], 'F: Sent [');
-  assert.equal(element('last-result').children[1].className, 'morse-symbols');
-  assert.equal(element('last-result').children[2], ']; expected [');
-  assert.equal(element('last-result').children[3].className, 'morse-symbols');
+  assert.equal(element('last-result').textContent, 'F: Sent ··—··; expected ··—·');
+  assert.equal(element('last-result').children[0], 'F: Sent ');
+  assert.equal(element('last-result').children[1].className, 'morse-symbols morse-pattern');
+  assert.equal(element('last-result').children[2], '; expected ');
+  assert.equal(element('last-result').children[3].className, 'morse-symbols morse-pattern');
   run("targetCharacter = 'F'; keyed = '..-.'; finishAttempt()");
-  assert.equal(element('last-result').textContent, 'F: Correct (··—·)');
+  assert.equal(element('last-result').textContent, 'F: Correct ··—·');
+  assert.equal(element('last-result').children[1].className, 'morse-symbols morse-pattern');
   run("targetCharacter = 'J'; keyed = '.---.'; finishAttempt()");
-  assert.equal(element('last-result').textContent, 'J: Sent [·———·]; expected [·———]');
-  assert.equal(element('last-result').children[1].className, 'morse-symbols');
-  assert.equal(element('last-result').children[3].className, 'morse-symbols');
+  assert.equal(element('last-result').textContent, 'J: Sent ·———·; expected ·———');
+  assert.equal(element('last-result').children[1].className, 'morse-symbols morse-pattern');
+  assert.equal(element('last-result').children[3].className, 'morse-symbols morse-pattern');
+  run("targetCharacter = '!'; keyed = ''; [...MORSE['!']].forEach(recordSymbol); recordSymbol('.')");
+  assert.equal(run('keyed'), '-.-.--', 'input stays capped at six symbols');
+  run('finishAttempt()');
+  assert.equal(element('last-result').textContent, '!: Correct —·—·——',
+    'a matching six-symbol character finishes after the character pause');
+  run("targetCharacter = 'A'; keyed = ''; recordSymbol('.')");
+  assert.equal(element('last-result').textContent, '!: Correct —·—·——',
+    'a valid prefix is not finished early');
+  run("recordSymbol('.')");
+  assert.equal(element('last-result').textContent, '!: Correct —·—·——',
+    'an impossible prefix stays in the current attempt until the character pause');
+  assert.equal(run('targetCharacter'), 'A');
+  assert.equal(run('keyed'), '..');
+  run('finishAttempt()');
+  assert.equal(element('last-result').textContent, 'A: Sent ··; expected ·—');
   element('last-result').textContent = '';
   assert.equal(run("encode('SOS 2 /').code"), '... --- ... / ..--- / -..-.');
   assert.equal(run("encode('A#').unsupported.join('')"), '#');
@@ -218,9 +236,9 @@ async function main() {
   assert.equal(element('listen-pattern').hidden, true);
   element('reveal').handlers.click();
   assert.equal(element('guess-status').textContent,
-    `The answer is ${character}: [${expectedCodes[character].replace(/\./g, '·').replace(/-/g, '—')}]`);
-  assert.equal(element('guess-status').children[0], `The answer is ${character}: [`);
-  assert.equal(element('guess-status').children[1].className, 'morse-symbols');
+    `The answer is ${character}: ${expectedCodes[character].replace(/\./g, '·').replace(/-/g, '—')}`);
+  assert.equal(element('guess-status').children[0], `The answer is ${character}: `);
+  assert.equal(element('guess-status').children[1].className, 'morse-symbols morse-pattern');
   element('guess').value = character.toLowerCase();
   element('guess-form').handlers.submit({ preventDefault() {} });
   assert.match(element('guess-status').textContent, /Correct/);
@@ -252,8 +270,9 @@ async function main() {
   await env.advance(179);
   assert.equal(element('last-result').textContent, '');
   await env.advance(1);
-  assert.equal(element('last-result').textContent, 'A: Correct (·—)');
+  assert.equal(element('last-result').textContent, 'A: Correct ·—');
   assert.notEqual(run('targetCharacter'), 'A');
+  run("targetCharacter = 'A'");
   env.listeners.keydown(event(' ', 'Space'));
   await env.advance(50);
   env.listeners.keyup(event(' ', 'Space'));
@@ -266,6 +285,20 @@ async function main() {
   assert.equal(inTextField.prevented, undefined);
   assert.equal(run('keyed'), '');
 
+  element('sound').checked = false;
+  element('key-light').checked = false;
+  run("targetCharacter = 'A'");
+  env.listeners.keydown(event(' ', 'Space'));
+  env.listeners.keyup(event(' ', 'Space'));
+  assert.equal(element('key-status').textContent, '');
+  env.listeners.keydown(event(' ', 'Space'));
+  env.listeners.keyup(event(' ', 'Space'));
+  assert.equal(element('key-status').textContent, '', 'silent keying does not repeat a warning');
+  run('resetKey()');
+  element('sound').checked = false;
+  element('key-light').checked = true;
+
+  element('last-result').textContent = '';
   run("targetCharacter = 'E'");
   env.listeners.keydown(event(' ', 'Space'));
   await env.advance(50);
@@ -274,10 +307,23 @@ async function main() {
   env.listeners.keydown(event(' ', 'Space'));
   await env.advance(50);
   env.listeners.keyup(event(' ', 'Space'));
+  await env.advance(179);
+  assert.equal(element('last-result').textContent, '',
+    'an impossible prefix does not advance before the character pause');
+  assert.equal(run('targetCharacter'), 'E');
+  await env.advance(1);
+  assert.equal(element('last-result').textContent, 'E: Sent ··; expected ·',
+    'an incorrect entry is graded after the character pause');
+  assert.equal(run('targetCharacter'), 'E', 'an incorrect entry keeps the same target for retry');
+  assert.equal(run('keyed'), '', 'the failed attempt is cleared for retry');
+  env.listeners.keydown(event(' ', 'Space'));
+  await env.advance(50);
+  env.listeners.keyup(event(' ', 'Space'));
+  assert.equal(element('last-result').textContent, 'E: Sent ··; expected ·',
+    'the error remains visible while retrying');
   await env.advance(180);
-  assert.equal(element('last-result').textContent, 'E: Sent [··]; expected [·]',
-    'a matching prefix is not graded before the character pause');
-  assert.notEqual(run('targetCharacter'), 'E', 'an incorrect entry advances automatically');
+  assert.equal(element('last-result').textContent, 'E: Correct ·');
+  assert.notEqual(run('targetCharacter'), 'E', 'a correct retry advances to the next target');
 
   run("targetCharacter = 'A'");
   env.listeners.keydown(event(' ', 'Space'));
@@ -285,7 +331,7 @@ async function main() {
   env.listeners.keyup(event(' ', 'Space'));
   env.elapseWithoutTimers(181);
   env.listeners.keydown(event(' ', 'Space'));
-  assert.equal(element('last-result').textContent, 'A: Sent [—]; expected [·—]',
+  assert.equal(element('last-result').textContent, 'A: Sent —; expected ·—',
     'a delayed timer is settled before the next press');
   await env.advance(50);
   env.listeners.keyup(event(' ', 'Space'));
@@ -304,16 +350,63 @@ async function main() {
   element('practice-group').handlers.change();
   element('wpm').handlers.input();
   assert.match(element('straight-timing').textContent, /60 ms.*180 ms.*120 ms/);
+  assert.equal(element('auto-speed').textContent, '20 WPM');
+
+  element('wpm').value = '10';
+  element('wpm').handlers.input();
+  assert.equal(element('auto-speed').textContent, '10 WPM');
+  element('last-result').textContent = '';
+  run("targetCharacter = 'G'");
+  env.listeners.keydown(event(' ', 'Space'));
+  await env.advance(360);
+  env.listeners.keyup(event(' ', 'Space'));
+  assert.equal(element('key-code').textContent, '—', 'a 3-unit press is recognized as a dash at 10 WPM');
+  await env.advance(479);
+  assert.equal(element('last-result').textContent, '');
+  env.listeners.keydown(event(' ', 'Space'));
+  await env.advance(360);
+  env.listeners.keyup(event(' ', 'Space'));
+  assert.equal(element('key-code').textContent, '——');
+  await env.advance(120);
+  env.listeners.keydown(event(' ', 'Space'));
+  await env.advance(120);
+  env.listeners.keyup(event(' ', 'Space'));
+  await env.advance(360);
+  assert.equal(element('last-result').textContent, 'G: Correct ——·',
+    'a slow multi-symbol character remains open while its pattern is incomplete');
+  element('wpm').value = '20';
+  element('wpm').handlers.input();
+
+  const adaptiveFixed = createEnvironment();
+  adaptiveFixed.element('sound').checked = false;
+  adaptiveFixed.element('wpm').value = '10';
+  adaptiveFixed.run("targetCharacter = 'G'");
+  const fixedEvent = event(' ', 'Space', adaptiveFixed.element('page'));
+  async function fixedPress(duration) {
+    adaptiveFixed.listeners.keydown(fixedEvent);
+    await adaptiveFixed.advance(duration);
+    adaptiveFixed.listeners.keyup(fixedEvent);
+  }
+  await fixedPress(360);
+  await adaptiveFixed.advance(480);
+  await fixedPress(360);
+  await adaptiveFixed.advance(720);
+  await fixedPress(120);
+  await adaptiveFixed.advance(360);
+  assert.equal(adaptiveFixed.element('last-result').textContent, 'G: Correct ——·',
+    'a valid prefix learns pauses longer than the initial fixed-mode grace period');
 
   element('key-mode').value = 'paddle';
   element('key-mode').handlers.change();
   element('wpm').value = '15';
+  run("targetCharacter = '5'");
   env.listeners.keydown(event('y', 'KeyZ'));
   await env.advance(350);
   env.listeners.keyup(event('y', 'KeyZ'));
   await env.advance(200);
   assert.equal(element('key-code').textContent, '···');
   run('resetKey()');
+  run("targetCharacter = 'R'");
   env.listeners.keydown(event('z', 'KeyZ'));
   await env.advance(20);
   env.listeners.keydown(event('x', 'KeyX'));
@@ -323,6 +416,7 @@ async function main() {
   await env.advance(200);
   assert.equal(element('key-code').textContent, '·—·');
   run('resetKey()');
+  run("targetCharacter = 'A'");
   env.listeners.keydown(event('z', 'KeyZ'));
   await env.advance(20);
   env.listeners.keydown(event('x', 'KeyX'));
@@ -331,6 +425,7 @@ async function main() {
   await env.advance(299);
   assert.equal(element('key-code').textContent, '·', 'Iambic A adds no element when both paddles are released');
   run('resetKey()');
+  run("targetCharacter = 'A'");
   env.listeners.keydown(event('z', 'KeyZ'));
   await env.advance(20);
   env.listeners.keydown(event('x', 'KeyX'));
@@ -340,6 +435,7 @@ async function main() {
   await env.advance(350);
   assert.equal(element('key-code').textContent, '·—', 'brief opposite paddle press is remembered');
   run('resetKey()');
+  run("targetCharacter = '5'");
   env.listeners.keydown(event('y', 'KeyZ'));
   await env.advance(20);
   env.listeners.keyup(event('y', 'KeyZ'));
@@ -355,21 +451,27 @@ async function main() {
   env.listeners.keyup(event('y', 'KeyZ'));
   env.elapseWithoutTimers(400);
   env.listeners.keydown(event('y', 'KeyZ'));
+  run("targetCharacter = 'A'");
   await new Promise(setImmediate);
-  assert.equal(element('last-result').textContent, 'E: Correct (·)',
+  assert.equal(element('last-result').textContent, 'E: Correct ·',
     'a delayed paddle completion is graded before the next character');
   assert.equal(element('key-code').textContent, '·', 'the next paddle press is not lost');
   env.listeners.keyup(event('y', 'KeyZ'));
   run('resetKey()');
+  element('last-result').textContent = '';
   run("targetCharacter = 'E'");
   env.listeners.keydown(event('y', 'KeyZ'));
   await env.advance(1200);
-  assert.equal(run('targetCharacter'), 'E', 'holding a paddle never advances the target');
-  assert.ok(run('keyOverflow'), 'long input is bounded without interrupting the paddle');
+  assert.equal(run('targetCharacter'), 'E', 'holding a paddle keeps the current target');
+  assert.equal(element('last-result').textContent, '');
+  assert.equal(run('keyed').length, 6, 'paddle input is limited to six recorded symbols');
   env.listeners.keyup(event('y', 'KeyZ'));
-  await env.advance(400);
-  assert.equal(element('last-result').textContent, 'E: Sent [······] (+ more); expected [·]');
+  await env.advance(300);
+  assert.equal(element('last-result').textContent, 'E: Sent ······; expected ·',
+    'a capped incorrect entry is graded after the character pause');
+  assert.equal(run('targetCharacter'), 'E', 'a held-key error keeps the same target');
   run('resetKey()');
+  run("targetCharacter = 'A'");
   const mouse = button => ({ button, target: element('dot'), preventDefault() {} });
   element('key-surface').handlers.mousedown(mouse(0));
   element('key-surface').handlers.mousedown(mouse(2));
@@ -379,6 +481,7 @@ async function main() {
   await env.advance(300);
   assert.equal(element('key-code').textContent, '·—', 'both mouse buttons operate the paddles');
   run('resetKey()');
+  run("targetCharacter = 'A'");
   const touch = (id, side) => ({ pointerType: 'touch', pointerId: id, target: element(side), preventDefault() {} });
   element('key-surface').handlers.pointerdown(touch(1, 'dot'));
   element('key-surface').handlers.pointerdown(touch(2, 'dash'));
@@ -414,6 +517,7 @@ async function main() {
   const pending = createEnvironment({ suspendedAudio: true });
   pending.element('key-mode').value = 'paddle';
   pending.element('key-mode').handlers.change();
+  pending.run("targetCharacter = 'A'");
   pending.listeners.keydown(event('z', 'KeyZ', pending.element('page')));
   pending.listeners.keydown(event('x', 'KeyX', pending.element('page')));
   pending.resumeAudio();
@@ -468,28 +572,32 @@ async function main() {
   await automatic.advance(80);
   await autoPress(240);
   await automatic.advance(240);
-  assert.equal(automatic.element('last-result').textContent, 'A: Correct (·—)');
-  for (let i = 0; i < 20; i++) {
+  assert.equal(automatic.element('last-result').textContent, 'A: Correct ·—');
+  for (let i = 0; i < 40; i++) {
     automatic.run("targetCharacter = 'E'");
     await autoPress(120);
+    if (i === 0) assert.equal(automatic.run('autoUnit'), 80,
+      'Auto keeps one timing unit for the whole character');
     await automatic.advance(3 * automatic.run('autoUnit') + 1);
-    assert.equal(automatic.element('last-result').textContent, 'E: Correct (·)');
+    if (i === 0) assert.equal(automatic.run('autoUnit'), 84,
+      'Auto makes one small speed adjustment after a correct character');
+    assert.equal(automatic.element('last-result').textContent, 'E: Correct ·');
   }
   assert.ok(Math.abs(automatic.run('1200 / autoUnit') - 10) < 0.1, 'speed follows slower keying');
   assert.equal(automatic.element('auto-speed').textContent, '≈ 10 WPM');
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 50; i++) {
     automatic.run("targetCharacter = 'E'");
     await autoPress(60);
     await automatic.advance(3 * automatic.run('autoUnit') + 1);
-    assert.equal(automatic.element('last-result').textContent, 'E: Correct (·)');
+    assert.equal(automatic.element('last-result').textContent, 'E: Correct ·');
   }
   assert.ok(Math.abs(automatic.run('1200 / autoUnit') - 20) < 0.2, 'speed follows faster keying');
   assert.equal(automatic.element('auto-speed').textContent, '≈ 20 WPM');
   automatic.run("targetCharacter = 'E'");
   await autoPress(60);
-  automatic.elapseWithoutTimers(2.5 * automatic.run('autoUnit'));
+  automatic.elapseWithoutTimers(3 * automatic.run('autoUnit') + 1);
   automatic.listeners.keydown(autoEvent);
-  assert.equal(automatic.element('last-result').textContent, 'E: Correct (·)',
+  assert.equal(automatic.element('last-result').textContent, 'E: Correct ·',
     'a timely next character is settled before its first press');
   await automatic.advance(60);
   automatic.listeners.keyup(autoEvent);
@@ -497,7 +605,8 @@ async function main() {
   automatic.element('timing-mode').value = 'fixed';
   automatic.element('timing-mode').handlers.change();
   assert.equal(automatic.element('calibration-pattern').hidden, true);
-  assert.equal(automatic.element('auto-speed').hidden, true);
+  assert.equal(automatic.element('auto-speed').hidden, false);
+  assert.equal(automatic.element('auto-speed').textContent, '15 WPM');
   assert.match(automatic.element('straight-timing').textContent, /80 ms.*240 ms.*160 ms/);
   automatic.element('timing-mode').value = 'auto';
   automatic.element('timing-mode').handlers.change();
@@ -510,6 +619,152 @@ async function main() {
   automatic.element('key-mode').value = 'straight';
   automatic.element('key-mode').handlers.change();
   assert.equal(automatic.element('target').textContent, 'R');
+
+  const calibrated = createEnvironment({ timingMode: 'auto' });
+  calibrated.element('sound').checked = false;
+  const calibrationEvent = event(' ', 'Space', calibrated.element('page'));
+  for (const duration of [80, 80, 80, 120, 80]) {
+    calibrated.listeners.keydown(calibrationEvent);
+    await calibrated.advance(duration);
+    calibrated.listeners.keyup(calibrationEvent);
+    await calibrated.advance(320);
+  }
+  assert.equal(calibrated.run('autoUnit'), 80, 'Auto derives its unit from the calibration dots');
+  assert.equal(calibrated.run('autoThresholdFactor'), 1.25,
+    'Auto places its symbol boundary between the calibrated dot and dash');
+  assert.equal(calibrated.run('interSymbolGap'), 320,
+    "Auto learns the operator's symbol spacing during R calibration");
+  calibrated.run("targetCharacter = 'T'");
+  calibrated.listeners.keydown(calibrationEvent);
+  await calibrated.advance(99);
+  calibrated.listeners.keyup(calibrationEvent);
+  await calibrated.advance(240);
+  assert.equal(calibrated.element('last-result').textContent, 'T: Sent ·; expected —');
+  assert.equal(calibrated.run('targetCharacter'), 'T', 'Auto keeps the target after a failed attempt');
+  assert.equal(calibrated.run('autoUnit'), 80, 'a borderline misclassification does not alter Auto speed');
+  calibrated.listeners.keydown(calibrationEvent);
+  await calibrated.advance(110);
+  calibrated.listeners.keyup(calibrationEvent);
+  await calibrated.advance(240);
+  assert.equal(calibrated.element('last-result').textContent, 'T: Correct —',
+    'the same target can be retried after a borderline miss');
+  assert.ok(calibrated.run('autoUnit') < 80 && calibrated.run('autoUnit') > 75,
+    'a correctly recognized borderline signal gradually adjusts the speed');
+  calibrated.run("targetCharacter = 'P'");
+  for (const [index, duration] of [80, 110, 110, 80].entries()) {
+    calibrated.listeners.keydown(calibrationEvent);
+    await calibrated.advance(duration);
+    calibrated.listeners.keyup(calibrationEvent);
+    await calibrated.advance(index < 3 ? 550 : 240);
+    if (index === 0) {
+      assert.equal(calibrated.run('targetCharacter'), 'P',
+        'Auto keeps a valid prefix open through a pause longer than five timing units');
+    }
+  }
+  assert.equal(calibrated.element('last-result').textContent, 'P: Correct ·——·',
+    'Auto accepts a complete character with dynamically learned symbol spacing');
+
+  const adaptive = createEnvironment({ timingMode: 'auto' });
+  adaptive.element('sound').checked = false;
+  const adaptiveEvent = event(' ', 'Space', adaptive.element('page'));
+  async function sendAdaptive(durations, gap, pause) {
+    for (const [index, duration] of durations.entries()) {
+      if (index) await adaptive.advance(gap);
+      adaptive.listeners.keydown(adaptiveEvent);
+      await adaptive.advance(duration);
+      adaptive.listeners.keyup(adaptiveEvent);
+    }
+    if (pause) await adaptive.advance(pause);
+  }
+  await sendAdaptive([30, 45, 30], 30, 0);
+  assert.equal(adaptive.run('autoUnit'), 30, 'the first recognizable R initializes even at 40 WPM');
+  assert.equal(adaptive.run('autoThresholdFactor'), 1.25);
+  assert.equal(adaptive.element('calibration-pattern').hidden, true);
+  adaptive.run("targetCharacter = 'A'");
+  await sendAdaptive([30, 90], 30, 90);
+  assert.ok(adaptive.run('autoThresholdFactor') > 1.25,
+    'a normal dash after an unusually short calibration dash adjusts the decision threshold');
+  const previousUnit = adaptive.run('autoUnit');
+  adaptive.run("targetCharacter = 'E'");
+  await sendAdaptive([90], 30, 3 * previousUnit + 1);
+  assert.equal(adaptive.element('last-result').textContent, 'E: Sent —; expected ·');
+  assert.equal(adaptive.run('autoUnit'), previousUnit,
+    'an ambiguous incorrect single signal does not train the timing');
+
+  const ambiguousCalibration = createEnvironment({ timingMode: 'auto' });
+  ambiguousCalibration.element('sound').checked = false;
+  const ambiguousEvent = event(' ', 'Space', ambiguousCalibration.element('page'));
+  for (const duration of [40, 90, 80]) {
+    ambiguousCalibration.listeners.keydown(ambiguousEvent);
+    await ambiguousCalibration.advance(duration);
+    ambiguousCalibration.listeners.keyup(ambiguousEvent);
+    await ambiguousCalibration.advance(40);
+  }
+  assert.equal(ambiguousCalibration.run('autoUnit'), null,
+    'calibration waits if the resulting threshold would classify a calibration dot as a dash');
+
+  const recovery = createEnvironment({ timingMode: 'auto' });
+  recovery.element('sound').checked = false;
+  const recoveryEvent = event(' ', 'Space', recovery.element('page'));
+  async function recoveryPress(duration) {
+    recovery.listeners.keydown(recoveryEvent);
+    await recovery.advance(duration);
+    recovery.listeners.keyup(recoveryEvent);
+  }
+  for (const duration of [40, 120, 40]) {
+    await recoveryPress(duration);
+    await recovery.advance(40);
+  }
+  recovery.run("targetCharacter = 'R'");
+  for (const [index, duration] of [40, 120, 120].entries()) {
+    if (index) await recovery.advance(40);
+    await recoveryPress(duration);
+  }
+  await recovery.advance(121);
+  assert.equal(recovery.element('last-result').textContent, 'R: Sent ·——; expected ·—·');
+  assert.equal(recovery.run('autoUnit'), 40,
+    'a mixed pattern inconsistent with the target does not train the timing');
+  for (const [index, duration] of [80, 240, 80].entries()) {
+    if (index) await recovery.advance(80);
+    await recoveryPress(duration);
+  }
+  await recovery.advance(3 * 40 + 1);
+  assert.equal(recovery.element('last-result').textContent, 'R: Sent ———; expected ·—·',
+    'a misclassified pattern remains an error');
+  assert.ok(recovery.run('autoUnit') > 40 && recovery.run('autoUnit') <= 44,
+    'a complete, clearly separated mixed pattern gently corrects an initial speed estimate');
+  for (let attempt = 0; attempt < 12 && recovery.run("targetCharacter === 'R'"); attempt++) {
+    for (const [index, duration] of [80, 240, 80].entries()) {
+      if (index) await recovery.advance(80);
+      await recoveryPress(duration);
+    }
+    await recovery.advance(3 * recovery.run('autoUnit') + 1);
+  }
+  assert.equal(recovery.element('last-result').textContent, 'R: Correct ·—·',
+    'Auto recovers from a substantially different starting speed');
+
+  const faster = createEnvironment({ timingMode: 'auto' });
+  faster.element('sound').checked = false;
+  const fasterEvent = event(' ', 'Space', faster.element('page'));
+  async function fasterPress(duration) {
+    faster.listeners.keydown(fasterEvent);
+    await faster.advance(duration);
+    faster.listeners.keyup(fasterEvent);
+  }
+  for (const duration of [80, 240, 80]) {
+    await fasterPress(duration);
+    await faster.advance(80);
+  }
+  faster.run("targetCharacter = 'R'");
+  for (let attempt = 0; attempt < 12 && faster.run("targetCharacter === 'R'"); attempt++) {
+    for (const [index, duration] of [40, 120, 40].entries()) {
+      if (index) await faster.advance(40);
+      await fasterPress(duration);
+    }
+    await faster.advance(3 * faster.run('autoUnit') + 1);
+  }
+  assert.equal(faster.element('last-result').textContent, 'R: Correct ·—·',
+    'Auto also recovers when the operator speeds up substantially');
 
   const storage = new Map();
   const preference = createEnvironment({ storage });
@@ -604,7 +859,7 @@ async function main() {
   }
   assert.equal(touching.element('auto-speed').textContent, '≈ 15 WPM');
 
-  for (const unit of [40, 80, 240]) {
+  for (const unit of [20, 40, 80, 240]) {
     const practice = createEnvironment({ timingMode: 'auto' });
     practice.element('sound').checked = false;
     const key = event(' ', 'Space', practice.element('page'));
@@ -627,7 +882,7 @@ async function main() {
       }
       await practice.advance(3 * practice.run('autoUnit') + 1);
       const displayed = code.replace(/\./g, '·').replace(/-/g, '—');
-      assert.equal(practice.element('last-result').textContent, `${target}: Correct (${displayed})`,
+      assert.equal(practice.element('last-result').textContent, `${target}: Correct ${displayed}`,
         `${target} at approximately ${1200 / unit} WPM`);
     }
   }
@@ -646,7 +901,7 @@ async function main() {
     }
     await session.advance(120);
     assert.equal(session.element('last-result').textContent,
-      `${target}: Correct (${code.replace(/\./g, '·').replace(/-/g, '—')})`);
+      `${target}: Correct ${code.replace(/\./g, '·').replace(/-/g, '—')}`);
   }
   assert.equal(session.timers.size, 0, 'a long session leaves no pending timers');
   console.log('Morse Playground tests passed.');

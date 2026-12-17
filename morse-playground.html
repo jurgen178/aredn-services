@@ -33,6 +33,9 @@
     textarea:focus-visible, input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible { outline: 3px solid #c55b36; outline-offset: 2px; }
     .morse { min-height: 52px; margin: 8px 0 16px; padding: 12px; border-radius: 7px; background: #f3f7f3; overflow-wrap: anywhere; white-space: pre-wrap; }
     .morse-symbols { font: 700 1.4rem/1.5 monospace; letter-spacing: .25em; }
+    .morse-pattern { display: inline-block; padding: 0 .25em; border-radius: 5px; background: #fff1d2; color: #593e11; font-size: 1.2rem; letter-spacing: .2em; white-space: nowrap; vertical-align: middle; }
+    #last-result:not(.error) .morse-pattern { background: #26d143; color: #315b3c; }
+    #last-result.error .morse-pattern { background: #ff9c75; color: #823d31; }
     .controls, .buttons, .options { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
     .controls { margin: 16px 0; }
     .controls label, .options label { display: inline-flex; gap: 8px; align-items: center; }
@@ -45,6 +48,8 @@
     button:disabled { opacity: .5; cursor: not-allowed; }
     .light-control { display: flex; align-items: center; gap: 14px; margin: 16px 0; }
     .light-control label { display: inline-flex; align-items: center; gap: 8px; }
+    .pattern-control { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; margin: 16px 0; }
+    .pattern-control label { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
     .lamp { flex: 0 0 64px; width: 64px; height: 64px; border: 4px solid #aebdb3; border-radius: 50%; background: #263d36; }
     .lamp.on { border-color: #e2a34c; background: #ffe19a; box-shadow: 0 0 18px #e2a34c; }
     .status { min-height: 1.5em; margin: 10px 0 0; color: #435d51; }
@@ -64,6 +69,11 @@
     details summary { color: #173b33; cursor: pointer; font-weight: 700; }
     .table { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr)); gap: 6px; margin-top: 16px; }
     .table div { display: flex; justify-content: space-between; gap: 10px; padding: 8px; border-radius: 6px; background: #f3f7f3; }
+    @media (max-width: 380px) {
+      .pattern-control label { font-size: .9rem; }
+      .pattern-control { column-gap: 4px; }
+      #listen-pattern { font-size: 1rem; letter-spacing: .12em; }
+    }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; } }
   </style>
 </head>
@@ -124,11 +134,11 @@
           </div>
           <div class="light-control">
             <div id="listen-lamp" class="lamp" aria-hidden="true"></div>
-            <div>
-              <label><input id="listen-light" type="checkbox" role="switch" checked> Light</label>
-              <label><input id="show-pattern" type="checkbox"> Show pattern</label>
-              <code id="listen-pattern" class="morse-symbols" hidden></code>
-            </div>
+            <label><input id="listen-light" type="checkbox" role="switch" checked> Light</label>
+          </div>
+          <div class="pattern-control">
+            <label><input id="show-pattern" type="checkbox"> Show pattern</label>
+            <code id="listen-pattern" class="morse-symbols morse-pattern" hidden></code>
           </div>
           <form id="guess-form">
             <label for="guess">Your answer</label>
@@ -158,14 +168,14 @@
             <label for="timing-mode">Timing</label>
             <select id="timing-mode">
               <option value="fixed">Fixed WPM</option>
-              <option value="auto">Auto</option>
+              <option value="auto" selected>Auto</option>
             </select>
             <output id="auto-speed" class="auto-speed" hidden></output>
           </div>
-          <p id="straight-help" class="hint">Press briefly for a dot; hold longer for a dash. Use the button or the Space key. The timing depends on the selected fixed or automatic speed. <span id="straight-timing"></span></p>
+          <p id="straight-help" class="hint">Press briefly for a dot; hold longer for a dash. In Auto mode, send the shown R with its dash about three times as long as each dot. Use the button or the Space key. <span id="straight-timing"></span></p>
           <p id="paddle-help" class="hint" hidden>Hold Dot or Dash to repeat; hold both to alternate. Use the key immediately left of X and X (Y/X on German keyboards, Z/X on English keyboards), or touch. With a mouse, left-click a paddle; right-click sends the other side.</p>
           <p class="hint">Pause briefly after each character. Your result and the next character appear automatically.</p>
-          <p class="target">Send: <strong id="target"></strong> <span id="calibration-pattern" class="morse-symbols" hidden>·—·</span></p>
+          <p class="target">Send: <strong id="target"></strong> <span id="calibration-pattern" class="morse-symbols morse-pattern" hidden>·—·</span></p>
           <div id="key-surface" class="buttons symbol-buttons">
             <button id="straight" type="button">Press for dot or dash</button>
             <button id="dot" type="button" hidden>Dot · (left of X)</button>
@@ -213,15 +223,17 @@
     let listeningCharacter = '';
     let targetCharacter = '';
     let keyed = '';
-    let keyOverflow = false;
     let attemptTimer = null;
     let attemptDeadline = null;
-    let nextInputDeadline = null;
     let inputVersion = 0;
     let straightStarted = null;
     let straightTone = null;
     let autoUnit = null;
+    let autoThresholdFactor = null;
     let autoSamples = [];
+    let autoDurations = [];
+    let interSymbolGap = null;
+    let lastSignalEnd = null;
     const straightSources = new Set();
     const paddles = { dot: new Set(), dash: new Set() };
     const pointerSides = new Map();
@@ -239,9 +251,9 @@
       return code.replace(/\./g, '·').replace(/-/g, '—');
     }
 
-    function morseSpan(code) {
+    function morseSpan(code, isPattern = false) {
       const span = document.createElement('span');
-      span.className = 'morse-symbols';
+      span.className = isPattern ? 'morse-symbols morse-pattern' : 'morse-symbols';
       span.textContent = displayMorse(code);
       return span;
     }
@@ -274,7 +286,7 @@
     }
 
     function setMorseStatus(id, parts, error = false) {
-      $(id).replaceChildren(...parts.map(part => typeof part === 'string' ? part : morseSpan(part.code)));
+      $(id).replaceChildren(...parts.map(part => typeof part === 'string' ? part : morseSpan(part.code, true)));
       $(id).classList.toggle('error', error);
     }
 
@@ -521,27 +533,27 @@
       if (attemptTimer !== null) clearTimeout(attemptTimer);
       attemptTimer = null;
       attemptDeadline = null;
-      nextInputDeadline = null;
     }
 
     function finishAttempt() {
       if (!keyed) { cancelAttemptTimer(); return; }
       const target = targetCharacter;
       const answer = keyed;
-      const correct = !keyOverflow && keyed === MORSE[target];
-      const overflow = keyOverflow;
-      newKeyTarget();
+      const correct = keyed === MORSE[target];
+      if (autoTiming()) updateAutoTiming(MORSE[target], correct);
+      if (correct) {
+        newKeyTarget();
+      } else resetKey();
       const parts = correct ?
-        [`${target}: Correct (`, { code: answer }, ')'] :
-        [`${target}: Sent [`, { code: answer }, `]${overflow ? ' (+ more)' : ''}; expected [`, { code: MORSE[target] }, ']'];
+        [`${target}: Correct `, { code: answer }] :
+        [`${target}: Sent `, { code: answer }, '; expected ', { code: MORSE[target] }];
       setMorseStatus('last-result', parts, !correct);
     }
 
-    function scheduleAttempt(deadline, nextInputTime = deadline) {
+    function scheduleAttempt(deadline) {
       if (!keyed) return;
       cancelAttemptTimer();
       attemptDeadline = deadline;
-      nextInputDeadline = nextInputTime;
       attemptTimer = setTimeout(finishAttempt, Math.max(0, deadline - performance.now()));
     }
 
@@ -552,7 +564,7 @@
         stopPlayback('', true);
       }
       if (attemptDeadline === null) return;
-      if (performance.now() >= nextInputDeadline) finishAttempt();
+      if (performance.now() >= attemptDeadline) finishAttempt();
       else cancelAttemptTimer();
     }
 
@@ -567,8 +579,9 @@
         if (autoUnit !== null) $('auto-speed').textContent = `≈ ${Math.round(1200 / autoUnit)} WPM`;
         return;
       }
-      $('auto-speed').hidden = true;
       const unit = 1200 / Number($('wpm').value);
+      $('auto-speed').hidden = false;
+      $('auto-speed').textContent = `${$('wpm').value} WPM`;
       $('straight-timing').textContent = `At this speed, a dot is about ${Math.round(unit)} ms and a dash ${Math.round(3 * unit)} ms; presses under ${Math.round(2 * unit)} ms count as dots.`;
     }
 
@@ -578,6 +591,7 @@
       cancelAttemptTimer();
       const hadInput = straightStarted !== null || paddleState !== null;
       straightStarted = null;
+      lastSignalEnd = null;
       straightSources.clear();
       $('straight').classList.remove('pressed');
       $('key-lamp').classList.remove('on');
@@ -605,7 +619,7 @@
     function resetKey() {
       cancelKeyInput();
       keyed = '';
-      keyOverflow = false;
+      autoDurations = [];
       $('key-code').textContent = autoTiming() && autoUnit === null ? 'Measuring speed...' : 'No signals yet';
       setStatus('key-status', '');
     }
@@ -618,25 +632,67 @@
       resetKey();
     }
 
-    function measureAuto(duration) {
-      autoSamples.push(duration);
+    function measureAuto(duration, gap) {
+      autoSamples.push({ duration, gap });
       if (autoSamples.length > 3) autoSamples.shift();
       if (autoSamples.length < 3) return;
       // R supplies two dots around a dash; keep measuring until they are distinguishable.
       const [first, dash, last] = autoSamples;
-      const dot = (first + last) / 2;
-      if (Math.min(first, last) < 10 || Math.max(first, last) > 2 * Math.min(first, last) || dash < 1.5 * dot || dash > 6 * dot) return;
-      autoUnit = (dot + dash / 3) / 2;
+      const dot = (first.duration + last.duration) / 2;
+      if (Math.min(first.duration, last.duration) < 10 ||
+          Math.max(first.duration, last.duration) > 2 * Math.min(first.duration, last.duration) ||
+          dash.duration < 1.5 * dot || dash.duration > 6 * dot ||
+          Math.max(first.duration, last.duration) >= (dot + Math.min(dash.duration, 3 * dot)) / 2) return;
+      const gaps = [dash.gap, last.gap].filter(value =>
+        value !== null && Number.isFinite(value) && value > 0);
+      interSymbolGap = gaps.length
+        ? gaps.reduce((total, value) => total + value, 0) / gaps.length
+        : null;
+      autoUnit = dot;
+      autoThresholdFactor = (dot + Math.min(dash.duration, 3 * dot)) / (2 * dot);
       autoSamples = [];
       updateStraightTiming();
       newKeyTarget();
     }
 
+    function updateAutoTiming(expected, correct) {
+      if (autoDurations.length !== expected.length) return;
+      const dots = autoDurations.filter((_, index) => expected[index] === '.');
+      const dashes = autoDurations.filter((_, index) => expected[index] === '-');
+      const average = values => values.reduce((sum, value) => sum + value, 0) / values.length;
+      const dot = dots.length ? average(dots) : null;
+      const dash = dashes.length ? average(dashes) : null;
+      // On an error, only learn from a complete, clearly separated mixed pattern.
+      if (!correct && (!dots.length || !dashes.length ||
+          Math.max(...dots) * 1.5 > Math.min(...dashes) ||
+          Math.max(...dots) > 2 * Math.min(...dots) ||
+          Math.max(...dashes) > 2 * Math.min(...dashes))) return;
+      const samples = autoDurations.map((duration, index) =>
+        Math.max(autoUnit / 2, Math.min(2 * autoUnit, duration / (expected[index] === '.' ? 1 : 3))));
+      autoUnit = 0.9 * autoUnit + 0.1 * average(samples);
+      if (dot !== null && dash !== null && dash >= 1.5 * dot) {
+        const factor = (1 + Math.min(dash / dot, 3)) / 2;
+        autoThresholdFactor = 0.9 * autoThresholdFactor + 0.1 * factor;
+      }
+      updateStraightTiming();
+    }
+
     function recordSymbol(symbol) {
-      if (keyed.length < 6) keyed += symbol;
-      else keyOverflow = true;
-      $('key-code').replaceChildren(morseSpan(keyed), ...(keyOverflow ? [' (more)'] : []));
+      if (keyed.length >= 6) return;
+      keyed += symbol;
+      $('key-code').replaceChildren(morseSpan(keyed));
       setStatus('key-status', '');
+    }
+
+    function characterGapMs(unit, useLearnedGap = false) {
+      const expected = MORSE[targetCharacter];
+      if (expected.startsWith(keyed) && keyed.length < expected.length) {
+        const learnedGap = useLearnedGap && interSymbolGap !== null
+          ? 2 * interSymbolGap
+          : 0;
+        return Math.max(5 * unit, learnedGap);
+      }
+      return 3 * unit;
     }
 
     async function startStraightTone(version) {
@@ -668,12 +724,16 @@
         prepareForInput();
         stopPlayback('Stopped.');
         const unit = autoTiming() && autoUnit !== null ? autoUnit : 1200 / Number($('wpm').value);
-        straightStarted = { time: performance.now(), unit, threshold: 2 * unit };
+        const time = performance.now();
+        straightStarted = {
+          time, unit,
+          gap: lastSignalEnd === null ? null : time - lastSignalEnd,
+          threshold: autoTiming() && autoThresholdFactor !== null ? autoThresholdFactor * unit : 2 * unit
+        };
         setStatus('key-status', '');
         $('straight').classList.add('pressed');
         $('key-lamp').classList.toggle('on', $('key-light').checked);
         if ($('sound').checked) startStraightTone(++inputVersion);
-        else if (!$('key-light').checked) setStatus('key-status', 'Turn on sound or this light to hear or see the signal.');
       }
       straightSources.add(source);
     }
@@ -682,19 +742,28 @@
       if (!straightSources.delete(source) || straightSources.size || straightStarted === null) return;
       const duration = performance.now() - straightStarted.time;
       const unit = straightStarted.unit;
+      const gap = straightStarted.gap;
+      const previousKeyed = keyed;
+      const threshold = straightStarted.threshold;
       cancelKeyInput(true);
-      if (autoTiming() && autoUnit === null) { measureAuto(duration); return; }
-      const symbol = duration < 2 * unit ? '.' : '-';
-      if (autoTiming() && duration > 0) {
-        const observed = duration / (symbol === '.' ? 1 : 3);
-        const limited = Math.max(unit / 2, Math.min(2 * unit, observed));
-        autoUnit = 0.8 * unit + 0.2 * limited;
-        updateStraightTiming();
+      if (autoTiming() && autoUnit === null) {
+        measureAuto(duration, gap);
+        if (autoUnit === null) lastSignalEnd = performance.now();
+        return;
       }
+      const symbol = duration < threshold ? '.' : '-';
+      if (autoTiming() && duration > 0 && keyed.length < 6) autoDurations.push(duration);
       recordSymbol(symbol);
       const end = performance.now();
-      const nextUnit = autoTiming() ? autoUnit : unit;
-      scheduleAttempt(end + 3 * nextUnit, end + (autoTiming() ? 2 : 3) * nextUnit);
+      const expected = MORSE[targetCharacter];
+      if (gap !== null && previousKeyed && expected.startsWith(previousKeyed) &&
+          previousKeyed.length < expected.length && expected.startsWith(keyed)) {
+        interSymbolGap = interSymbolGap === null
+          ? gap
+          : 0.9 * interSymbolGap + 0.1 * gap;
+      }
+      lastSignalEnd = end;
+      scheduleAttempt(end + characterGapMs(unit, true));
     }
 
     function held(side) { return paddles[side].size > 0; }
@@ -732,7 +801,7 @@
     function schedulePaddleAttempt(state) {
       if (state !== paddleState || state.elementActive || state.lastEnd === null ||
           held('dot') || held('dash') || state.memory.dot || state.memory.dash) return;
-      scheduleAttempt(state.lastEnd + 3 * state.unit);
+      scheduleAttempt(state.lastEnd + characterGapMs(state.unit));
     }
 
     function paddleDown(side, source) {
@@ -796,7 +865,7 @@
     });
     $('reveal').addEventListener('click', () => {
       if (!listeningCharacter) { setStatus('guess-status', 'Choose a new character first.', true); return; }
-      setMorseStatus('guess-status', [`The answer is ${listeningCharacter}: [`, { code: MORSE[listeningCharacter] }, ']']);
+      setMorseStatus('guess-status', [`The answer is ${listeningCharacter}: `, { code: MORSE[listeningCharacter] }]);
     });
     $('practice-group').addEventListener('change', () => {
       newKeyTarget();
@@ -804,7 +873,10 @@
     });
     $('timing-mode').addEventListener('change', () => {
       autoUnit = null;
+      autoThresholdFactor = null;
       autoSamples = [];
+      interSymbolGap = null;
+      lastSignalEnd = null;
       setStatus('last-result', '');
       newKeyTarget();
       updateStraightTiming();

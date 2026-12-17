@@ -62,6 +62,13 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue) -or
 $Board = "arduino:esp32:nano_nora"
 $Port  = "COM7"
 
+Write-Host "Generating Morse Playground page." -ForegroundColor Cyan
+& node (Join-Path $PSScriptRoot "test\generate-morse-page.js")
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "`n[ERROR] Morse Playground page generation failed!" -ForegroundColor Red
+    exit $LASTEXITCODE
+}
+
 Write-Host "[1/5] Compiling for Nano ESP32." -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
 & $ArduinoCli compile --libraries $LibraryDir -b $Board --output-dir $BuildDir
