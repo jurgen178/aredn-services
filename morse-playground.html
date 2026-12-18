@@ -14,6 +14,8 @@
     .header-label, .experimental-note { display: none; }
     .controller-page .header-label, .controller-page .experimental-note { display: block; }
     .header-label { margin: 0 0 7px; color: #c8d9ce; font-size: .76rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+    .standalone-header { display: block; text-transform: none; }
+    .controller-page .standalone-header { display: none; }
     .header-label-link { color: inherit; text-decoration: none; }
     .header-label-link:hover, .header-label-link:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
     .header-label-link:focus-visible { outline: 2px solid #e2a34c; outline-offset: 3px; }
@@ -97,6 +99,7 @@
   <header>
     <div class="wrap">
       <p id="portal-header" class="header-label"><a class="header-label-link" href="/" title="Open the AREDN services portal">AREDN · Local services</a></p>
+      <p class="header-label standalone-header"><a class="header-label-link" href="https://bitfabrik.io/tools.html">Tools | bitfabrik.io</a></p>
       <h1>Morse Playground</h1>
       <p class="subtitle">Listen, practice, and learn Morse code. No radio or internet connection required.</p>
       <p class="experimental-note">EXPERIMENTAL ESP32 WEB SERVICE · <a href="https://github.com/jurgen178/aredn-services" target="_blank" rel="noopener noreferrer">Project on GitHub</a></p>

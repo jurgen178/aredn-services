@@ -11,6 +11,12 @@ assert.equal(header.split('R"AREDN_MORSE(')[1].split(')AREDN_MORSE";')[0], html,
 assert.match(html, /<option value="auto" selected>Auto<\/option>/, 'Auto is the default timing mode');
 assert.match(html, /<a class="header-label-link" href="\/"[^>]*>AREDN · Local services<\/a>/,
   'the header links to the services portal');
+assert.match(html, /<p class="header-label standalone-header"><a class="header-label-link" href="https:\/\/bitfabrik\.io\/tools\.html">Tools \| bitfabrik\.io<\/a><\/p>/,
+  'the standalone header links to the tools overview');
+assert.match(html, /\.standalone-header \{ display: block;[^}]*\}/,
+  'the standalone header is visible by default');
+assert.match(html, /\.controller-page \.standalone-header \{ display: none; \}/,
+  'the standalone header is hidden on the controller page');
 assert.match(html, /<p class="experimental-note">EXPERIMENTAL ESP32 WEB SERVICE · <a href="https:\/\/github\.com\/jurgen178\/aredn-services" target="_blank" rel="noopener noreferrer">Project on GitHub<\/a><\/p>/,
   'the controller page links to the project');
 assert.match(html, /\.header-label, \.experimental-note \{ display: none; \}/,
