@@ -598,7 +598,10 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
           if (reference) reference.symbols[event.symbolIndex].classList.remove('current-symbol');
         }, (lead + event.start + event.duration) * 1000));
       });
-      active.timers.push(setTimeout(() => stopPlayback('Finished.', true), (lead + timeline.duration) * 1000));
+      const completionMessage = feedbackId === 'guess-status'
+        ? 'Your turn: enter the character you heard.'
+        : 'Finished.';
+      active.timers.push(setTimeout(() => stopPlayback(completionMessage, true), (lead + timeline.duration) * 1000));
       return true;
     }
 
