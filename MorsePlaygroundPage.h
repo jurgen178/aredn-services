@@ -37,6 +37,7 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
     .intro { margin: 8px 0 16px; }
     .hint { margin: 8px 0; font-size: .9rem; }
     label { display: block; font-weight: 700; }
+    label[for="message"] { margin-bottom: 8px; }
     textarea, input[type="text"], select { width: 100%; padding: 10px; border: 1px solid #aebdb3; border-radius: 6px; font: inherit; }
     .message-input { position: relative; }
     .message-input textarea, .message-highlight { width: 100%; min-height: 95px; padding: 10px; font: inherit; line-height: normal; white-space: pre-wrap; overflow-wrap: break-word; scrollbar-gutter: stable; }
@@ -48,6 +49,8 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
     .morse { min-height: 52px; margin: 8px 0 16px; padding: 12px; border-radius: 7px; background: #f3f7f3; overflow-wrap: anywhere; white-space: pre-wrap; }
     .message-code { margin: 8px 0 16px; }
     .morse-symbols { font: 700 1.4rem/1.5 monospace; letter-spacing: .25em; }
+    .morse-word { display: inline-block; max-width: 100%; margin: 0 .6em .35em 0; padding: .2em .4em; border: 1px solid #aebdb3; border-radius: 8px; background: #e4eee8; vertical-align: middle; }
+    .morse-letter { display: inline-block; padding: 0 .25em; border-radius: 5px; background: #fff1d2; color: #593e11; }
     .morse-pattern { display: inline-block; padding: 0 .25em; border-radius: 5px; background: #fff1d2; color: #593e11; font-size: 1.2rem; letter-spacing: .2em; white-space: nowrap; vertical-align: middle; }
     #last-result:not(.error) .morse-pattern { background: #26d143; color: #315b3c; }
     #last-result.error .morse-pattern { background: #ff9c75; color: #823d31; }
@@ -72,6 +75,10 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
     .practice-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 18px; }
     .exercise { padding: 18px; border: 1px solid #d7ded7; border-radius: 10px; }
     .exercise input[type="text"] { margin: 8px 0 12px; }
+    .listen-keyboard { display: none; margin: 12px 0; }
+    .listen-keyboard-row { display: flex; justify-content: center; gap: 4px; margin: 4px 0; }
+    .listen-keyboard button { flex: 1 1 0; min-width: 0; min-height: 46px; padding: 6px 1px; font-size: 1rem; }
+    #listen-group, #practice-group, #key-mode, #timing-mode { margin: 8px 0 16px; }
     .target { margin: 12px 0; font-size: 1.15rem; }
     .target strong { font-size: 1.8rem; color: #173b33; }
     .auto-speed { display: block; margin-top: 8px; color: #173b33; font-size: 1.1rem; }
@@ -90,7 +97,10 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
       .pattern-control label { font-size: .9rem; }
       .pattern-control { column-gap: 4px; }
       #listen-pattern { font-size: 1rem; letter-spacing: .12em; }
+      .listen-keyboard-row { gap: 2px; }
+      .listen-keyboard button { min-height: 42px; font-size: .9rem; }
     }
+    @media (max-width: 600px) { .listen-keyboard { display: block; } }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; } }
   </style>
   <script data-page-context>
@@ -134,7 +144,6 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
       <p class="hint">Letters A–Z, numbers and common punctuation.</p>
       <details id="message-code" class="message-code" open>
         <summary>Morse code</summary>
-        <p class="hint">Morse uses · for a dot and — for a dash. Spaces create word gaps; below, / visually separates words, while typing / sends the punctuation code —··—·.</p>
         <div id="encoded" class="morse" aria-label="Morse code"></div>
       </details>
       <div class="buttons">
@@ -154,12 +163,20 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
       <div class="practice-grid">
         <section class="exercise" aria-labelledby="listen-title">
           <h3 id="listen-title">Listen and recognize</h3>
-          <p class="hint">Play a random letter or number, then enter what you heard or saw.</p>
+          <p class="hint">On a phone, tap the matching key below. On desktop, press its key.</p>
+          <label for="listen-group">Characters</label>
+          <select id="listen-group">
+            <option value="starter">Getting started: E T A N I M</option>
+            <option value="letters" selected>Letters A–Z</option>
+            <option value="numbers">Numbers 0–9</option>
+            <option value="all">Letters and numbers</option>
+          </select>
           <div class="buttons">
             <button id="listen-new" type="button">New character</button>
             <button id="listen-repeat" type="button" class="secondary" disabled>Repeat</button>
             <button id="listen-stop" type="button" class="secondary" disabled>Stop</button>
           </div>
+          <div id="listen-keyboard" class="listen-keyboard" role="group" aria-label="Character keyboard"></div>
           <div class="light-control">
             <div id="listen-lamp" class="lamp" aria-hidden="true"></div>
             <label><input id="listen-light" type="checkbox" role="switch" checked> Light</label>
@@ -168,15 +185,7 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
             <label><input id="show-pattern" type="checkbox"> Show pattern</label>
             <code id="listen-pattern" class="morse-symbols morse-pattern" hidden></code>
           </div>
-          <form id="guess-form">
-            <label for="guess">Your answer</label>
-            <input id="guess" type="text" maxlength="1" autocomplete="off" autocapitalize="characters">
-            <div class="buttons">
-              <button type="submit">Check answer</button>
-              <button id="reveal" type="button" class="secondary">Show answer</button>
-            </div>
-          </form>
-          <p id="guess-status" class="status" role="status" aria-live="polite">Choose a new character to begin.</p>
+          <p id="guess-status" class="status" role="status" aria-live="polite">Click "New character" to begin.</p>
         </section>
         <section class="exercise" aria-labelledby="key-title">
           <h3 id="key-title">Send a character</h3>
@@ -250,6 +259,10 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
     let playback = null;
     let playbackVersion = 0;
     let listeningCharacter = '';
+    let listeningFailures = 0;
+    let listeningAdvanceTimer = null;
+    let listeningLocked = false;
+    let listeningKeyButtons = [];
     let targetCharacter = '';
     let keyed = '';
     let attemptTimer = null;
@@ -329,6 +342,7 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
       'send-light': { checkbox: true },
       'listen-light': { checkbox: true },
       'show-pattern': { checkbox: true },
+      'listen-group': { values: ['starter', 'letters', 'numbers', 'all'] },
       'key-light': { checkbox: true },
       'practice-group': { values: ['starter', 'letters', 'numbers', 'all'] },
       'key-mode': { values: ['straight', 'paddle'] },
@@ -388,7 +402,18 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
       if (playback && playback.feedbackId === 'play-status') stopPlayback('Stopped.');
       const result = encode($('message').value);
       if (result.code) {
-        $('encoded').replaceChildren(...result.code.split(/([ /]+)/).map(part => /^[.-]+$/.test(part) ? morseSpan(part) : part));
+        const words = result.code.split(' / ').map(wordCode => {
+          const word = document.createElement('span');
+          word.className = 'morse-word';
+          wordCode.split(' ').forEach((letterCode, letterIndex) => {
+            if (letterIndex) word.append('   ');
+            const letter = morseSpan(letterCode);
+            letter.classList.add('morse-letter');
+            word.append(letter);
+          });
+          return word;
+        });
+        $('encoded').replaceChildren(...words);
       } else {
         $('encoded').textContent = 'Your Morse code appears here.';
       }
@@ -410,12 +435,13 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
         }
       }
       const words = text.toUpperCase().trim().split(/\s+/).filter(Boolean);
-      words.forEach((word, wordIndex) => {
-        if (wordIndex) $('encoded').append(' / ');
+      words.forEach(word => {
+        const wordGroup = document.createElement('span');
+        wordGroup.className = 'morse-word';
         [...word].forEach((character, characterIndex) => {
-          if (characterIndex) $('encoded').append(' ');
+          if (characterIndex) wordGroup.append('   ');
           const code = document.createElement('span');
-          code.className = 'morse-symbols';
+          code.className = 'morse-symbols morse-letter';
           const parts = [];
           [...MORSE[character]].forEach(symbol => {
             const part = document.createElement('span');
@@ -423,10 +449,11 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
             code.append(part);
             parts.push(part);
           });
-          $('encoded').append(code);
+          wordGroup.append(code);
           codes.push(code);
           symbols.push(parts);
         });
+        $('encoded').append(wordGroup);
       });
       $('message-highlight').hidden = false;
       $('message-input').classList.add('playing');
@@ -591,6 +618,29 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
     function randomCharacter(previous, characters = practiceCharacters) {
       const choices = characters.includes(previous) ? characters.replace(previous, '') : characters;
       return choices[Math.floor(Math.random() * choices.length)];
+    }
+
+    function buildListeningKeyboard() {
+      listeningKeyButtons = [];
+      const rows = ['1234567890', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'];
+      $('listen-keyboard').replaceChildren(...rows.map(characters => {
+        const row = document.createElement('div');
+        row.className = 'listen-keyboard-row';
+        [...characters].forEach(character => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = character;
+          button.disabled = true;
+          button.addEventListener('click', () => checkListeningGuess(character));
+          row.append(button);
+          listeningKeyButtons.push(button);
+        });
+        return row;
+      }));
+    }
+
+    function setListeningKeyboardEnabled(enabled) {
+      listeningKeyButtons.forEach(button => { button.disabled = !enabled; });
     }
 
     function cancelAttemptTimer() {
@@ -929,31 +979,71 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
     $('sound').addEventListener('change', () => saveSetting('sound'));
     $('play').addEventListener('click', () => playText($('message').value));
     $('stop').addEventListener('click', () => stopPlayback('Stopped.'));
-    $('listen-stop').addEventListener('click', () => stopPlayback('Stopped.'));
-    $('listen-new').addEventListener('click', () => {
-      listeningCharacter = randomCharacter(listeningCharacter);
+    $('listen-stop').addEventListener('click', () => {
+      if (listeningAdvanceTimer !== null) {
+        clearTimeout(listeningAdvanceTimer);
+        listeningAdvanceTimer = null;
+      }
+      listeningLocked = false;
+      setListeningKeyboardEnabled(!!listeningCharacter);
+      stopPlayback('Stopped.');
+    });
+    function startListeningCharacter() {
+      if (listeningAdvanceTimer !== null) {
+        clearTimeout(listeningAdvanceTimer);
+        listeningAdvanceTimer = null;
+      }
+      listeningLocked = false;
+      listeningCharacter = randomCharacter(listeningCharacter, practiceGroups[$('listen-group').value]);
+      listeningFailures = 0;
+      setListeningKeyboardEnabled(true);
       $('listen-pattern').textContent = displayMorse(MORSE[listeningCharacter]);
-      $('guess').value = '';
       $('listen-repeat').disabled = false;
       setStatus('guess-status', 'What character was that?');
       playText(listeningCharacter, 'guess-status');
-    });
+    }
+    $('listen-new').addEventListener('click', startListeningCharacter);
     $('listen-repeat').addEventListener('click', () => playText(listeningCharacter, 'guess-status'));
     $('show-pattern').addEventListener('change', () => {
       $('listen-pattern').hidden = !$('show-pattern').checked;
       saveSetting('show-pattern');
     });
-    $('guess-form').addEventListener('submit', event => {
+    $('listen-group').addEventListener('change', () => {
+      saveSetting('listen-group');
+      startListeningCharacter();
+    });
+    function checkListeningGuess(value) {
+      if (!listeningCharacter || listeningLocked) return;
+      const guess = value.toUpperCase();
+      if (guess === listeningCharacter) {
+        listeningFailures = 0;
+        listeningLocked = true;
+        setListeningKeyboardEnabled(false);
+        setStatus('guess-status', 'Correct!');
+        listeningAdvanceTimer = setTimeout(startListeningCharacter, 700);
+      } else {
+        listeningFailures++;
+        if (listeningFailures >= 3) {
+          listeningLocked = true;
+          setListeningKeyboardEnabled(false);
+          setMorseStatus('guess-status', [`The answer is ${listeningCharacter}: `, { code: MORSE[listeningCharacter] }]);
+          listeningAdvanceTimer = setTimeout(startListeningCharacter, 1800);
+        } else {
+          setStatus('guess-status', `Not quite. Try again (${listeningFailures} of 3).`, true);
+        }
+      }
+    }
+    document.addEventListener('keydown', event => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
+      const target = event.target;
+      if (target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+      if (!listeningCharacter || listeningLocked) return;
+      const guess = event.key.toUpperCase();
+      if (!/^[A-Z0-9]$/.test(guess)) return;
       event.preventDefault();
-      if (!listeningCharacter) { setStatus('guess-status', 'Choose a new character first.', true); return; }
-      const guess = $('guess').value.trim().toUpperCase();
-      if (!guess) { setStatus('guess-status', 'Enter a letter or number.', true); return; }
-      setStatus('guess-status', guess === listeningCharacter ? 'Correct! Try another character.' : 'Not quite. Listen again or show the answer.', guess !== listeningCharacter);
-    });
-    $('reveal').addEventListener('click', () => {
-      if (!listeningCharacter) { setStatus('guess-status', 'Choose a new character first.', true); return; }
-      setMorseStatus('guess-status', [`The answer is ${listeningCharacter}: `, { code: MORSE[listeningCharacter] }]);
-    });
+      event.stopImmediatePropagation();
+      checkListeningGuess(guess);
+    }, true);
     $('practice-group').addEventListener('change', () => {
       calibrationRetryTarget = null;
       newKeyTarget();
@@ -1107,6 +1197,7 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
     updateMessage();
     $('speed').textContent = $('wpm').value;
     $('listen-pattern').hidden = !$('show-pattern').checked;
+    buildListeningKeyboard();
     newKeyTarget();
     updateKeyMode();
   </script>

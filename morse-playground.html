@@ -70,6 +70,9 @@
     .practice-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 18px; }
     .exercise { padding: 18px; border: 1px solid #d7ded7; border-radius: 10px; }
     .exercise input[type="text"] { margin: 8px 0 12px; }
+    .listen-keyboard { display: none; margin: 12px 0; }
+    .listen-keyboard-row { display: flex; justify-content: center; gap: 4px; margin: 4px 0; }
+    .listen-keyboard button { flex: 1 1 0; min-width: 0; min-height: 46px; padding: 6px 1px; font-size: 1rem; }
     #listen-group, #practice-group, #key-mode, #timing-mode { margin: 8px 0 16px; }
     .target { margin: 12px 0; font-size: 1.15rem; }
     .target strong { font-size: 1.8rem; color: #173b33; }
@@ -89,7 +92,10 @@
       .pattern-control label { font-size: .9rem; }
       .pattern-control { column-gap: 4px; }
       #listen-pattern { font-size: 1rem; letter-spacing: .12em; }
+      .listen-keyboard-row { gap: 2px; }
+      .listen-keyboard button { min-height: 42px; font-size: .9rem; }
     }
+    @media (max-width: 600px) { .listen-keyboard { display: block; } }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; } }
   </style>
   <script data-page-context>
@@ -152,7 +158,7 @@
       <div class="practice-grid">
         <section class="exercise" aria-labelledby="listen-title">
           <h3 id="listen-title">Listen and recognize</h3>
-          <p class="hint">Play a random letter or number, then press its key.</p>
+          <p class="hint">On a phone, tap the matching key below. On desktop, press its key.</p>
           <label for="listen-group">Characters</label>
           <select id="listen-group">
             <option value="starter">Getting started: E T A N I M</option>
@@ -165,6 +171,7 @@
             <button id="listen-repeat" type="button" class="secondary" disabled>Repeat</button>
             <button id="listen-stop" type="button" class="secondary" disabled>Stop</button>
           </div>
+          <div id="listen-keyboard" class="listen-keyboard" role="group" aria-label="Character keyboard"></div>
           <div class="light-control">
             <div id="listen-lamp" class="lamp" aria-hidden="true"></div>
             <label><input id="listen-light" type="checkbox" role="switch" checked> Light</label>
@@ -173,7 +180,7 @@
             <label><input id="show-pattern" type="checkbox"> Show pattern</label>
             <code id="listen-pattern" class="morse-symbols morse-pattern" hidden></code>
           </div>
-          <p id="guess-status" class="status" role="status" aria-live="polite">Choose a new character to begin.</p>
+          <p id="guess-status" class="status" role="status" aria-live="polite">Click "New character" to begin.</p>
         </section>
         <section class="exercise" aria-labelledby="key-title">
           <h3 id="key-title">Send a character</h3>
@@ -250,6 +257,7 @@
     let listeningFailures = 0;
     let listeningAdvanceTimer = null;
     let listeningLocked = false;
+    let listeningKeyButtons = [];
     let targetCharacter = '';
     let keyed = '';
     let attemptTimer = null;
@@ -607,6 +615,29 @@
       return choices[Math.floor(Math.random() * choices.length)];
     }
 
+    function buildListeningKeyboard() {
+      listeningKeyButtons = [];
+      const rows = ['1234567890', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'];
+      $('listen-keyboard').replaceChildren(...rows.map(characters => {
+        const row = document.createElement('div');
+        row.className = 'listen-keyboard-row';
+        [...characters].forEach(character => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = character;
+          button.disabled = true;
+          button.addEventListener('click', () => checkListeningGuess(character));
+          row.append(button);
+          listeningKeyButtons.push(button);
+        });
+        return row;
+      }));
+    }
+
+    function setListeningKeyboardEnabled(enabled) {
+      listeningKeyButtons.forEach(button => { button.disabled = !enabled; });
+    }
+
     function cancelAttemptTimer() {
       if (attemptTimer !== null) clearTimeout(attemptTimer);
       attemptTimer = null;
@@ -949,6 +980,7 @@
         listeningAdvanceTimer = null;
       }
       listeningLocked = false;
+      setListeningKeyboardEnabled(!!listeningCharacter);
       stopPlayback('Stopped.');
     });
     function startListeningCharacter() {
@@ -959,6 +991,7 @@
       listeningLocked = false;
       listeningCharacter = randomCharacter(listeningCharacter, practiceGroups[$('listen-group').value]);
       listeningFailures = 0;
+      setListeningKeyboardEnabled(true);
       $('listen-pattern').textContent = displayMorse(MORSE[listeningCharacter]);
       $('listen-repeat').disabled = false;
       setStatus('guess-status', 'What character was that?');
@@ -974,6 +1007,27 @@
       saveSetting('listen-group');
       startListeningCharacter();
     });
+    function checkListeningGuess(value) {
+      if (!listeningCharacter || listeningLocked) return;
+      const guess = value.toUpperCase();
+      if (guess === listeningCharacter) {
+        listeningFailures = 0;
+        listeningLocked = true;
+        setListeningKeyboardEnabled(false);
+        setStatus('guess-status', 'Correct!');
+        listeningAdvanceTimer = setTimeout(startListeningCharacter, 700);
+      } else {
+        listeningFailures++;
+        if (listeningFailures >= 3) {
+          listeningLocked = true;
+          setListeningKeyboardEnabled(false);
+          setMorseStatus('guess-status', [`The answer is ${listeningCharacter}: `, { code: MORSE[listeningCharacter] }]);
+          listeningAdvanceTimer = setTimeout(startListeningCharacter, 1800);
+        } else {
+          setStatus('guess-status', `Not quite. Try again (${listeningFailures} of 3).`, true);
+        }
+      }
+    }
     document.addEventListener('keydown', event => {
       if (event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
       const target = event.target;
@@ -983,21 +1037,7 @@
       if (!/^[A-Z0-9]$/.test(guess)) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (guess === listeningCharacter) {
-        listeningFailures = 0;
-        listeningLocked = true;
-        setStatus('guess-status', 'Correct!');
-        listeningAdvanceTimer = setTimeout(startListeningCharacter, 700);
-      } else {
-        listeningFailures++;
-        if (listeningFailures >= 3) {
-          listeningLocked = true;
-          setMorseStatus('guess-status', [`The answer is ${listeningCharacter}: `, { code: MORSE[listeningCharacter] }]);
-          listeningAdvanceTimer = setTimeout(startListeningCharacter, 1800);
-        } else {
-          setStatus('guess-status', `Not quite. Try again (${listeningFailures} of 3).`, true);
-        }
-      }
+      checkListeningGuess(guess);
     }, true);
     $('practice-group').addEventListener('change', () => {
       calibrationRetryTarget = null;
@@ -1152,6 +1192,7 @@
     updateMessage();
     $('speed').textContent = $('wpm').value;
     $('listen-pattern').hidden = !$('show-pattern').checked;
+    buildListeningKeyboard();
     newKeyTarget();
     updateKeyMode();
   </script>
