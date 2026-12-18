@@ -67,6 +67,7 @@
     .practice-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 18px; }
     .exercise { padding: 18px; border: 1px solid #d7ded7; border-radius: 10px; }
     .exercise input[type="text"] { margin: 8px 0 12px; }
+    #listen-group, #practice-group, #key-mode, #timing-mode { margin: 8px 0 16px; }
     .target { margin: 12px 0; font-size: 1.15rem; }
     .target strong { font-size: 1.8rem; color: #173b33; }
     .auto-speed { display: block; margin-top: 8px; color: #173b33; font-size: 1.1rem; }
@@ -149,7 +150,14 @@
       <div class="practice-grid">
         <section class="exercise" aria-labelledby="listen-title">
           <h3 id="listen-title">Listen and recognize</h3>
-          <p class="hint">Play a random letter or number, then enter what you heard or saw.</p>
+          <p class="hint">Play a random letter or number, then press its key.</p>
+          <label for="listen-group">Characters</label>
+          <select id="listen-group">
+            <option value="starter">Getting started: E T A N I M</option>
+            <option value="letters" selected>Letters A–Z</option>
+            <option value="numbers">Numbers 0–9</option>
+            <option value="all">Letters and numbers</option>
+          </select>
           <div class="buttons">
             <button id="listen-new" type="button">New character</button>
             <button id="listen-repeat" type="button" class="secondary" disabled>Repeat</button>
@@ -163,14 +171,6 @@
             <label><input id="show-pattern" type="checkbox"> Show pattern</label>
             <code id="listen-pattern" class="morse-symbols morse-pattern" hidden></code>
           </div>
-          <form id="guess-form">
-            <label for="guess">Your answer</label>
-            <input id="guess" type="text" maxlength="1" autocomplete="off" autocapitalize="characters">
-            <div class="buttons">
-              <button type="submit">Check answer</button>
-              <button id="reveal" type="button" class="secondary">Show answer</button>
-            </div>
-          </form>
           <p id="guess-status" class="status" role="status" aria-live="polite">Choose a new character to begin.</p>
         </section>
         <section class="exercise" aria-labelledby="key-title">
@@ -245,6 +245,9 @@
     let playback = null;
     let playbackVersion = 0;
     let listeningCharacter = '';
+    let listeningFailures = 0;
+    let listeningAdvanceTimer = null;
+    let listeningLocked = false;
     let targetCharacter = '';
     let keyed = '';
     let attemptTimer = null;
@@ -324,6 +327,7 @@
       'send-light': { checkbox: true },
       'listen-light': { checkbox: true },
       'show-pattern': { checkbox: true },
+      'listen-group': { values: ['starter', 'letters', 'numbers', 'all'] },
       'key-light': { checkbox: true },
       'practice-group': { values: ['starter', 'letters', 'numbers', 'all'] },
       'key-mode': { values: ['straight', 'paddle'] },
@@ -924,31 +928,62 @@
     $('sound').addEventListener('change', () => saveSetting('sound'));
     $('play').addEventListener('click', () => playText($('message').value));
     $('stop').addEventListener('click', () => stopPlayback('Stopped.'));
-    $('listen-stop').addEventListener('click', () => stopPlayback('Stopped.'));
-    $('listen-new').addEventListener('click', () => {
-      listeningCharacter = randomCharacter(listeningCharacter);
+    $('listen-stop').addEventListener('click', () => {
+      if (listeningAdvanceTimer !== null) {
+        clearTimeout(listeningAdvanceTimer);
+        listeningAdvanceTimer = null;
+      }
+      listeningLocked = false;
+      stopPlayback('Stopped.');
+    });
+    function startListeningCharacter() {
+      if (listeningAdvanceTimer !== null) {
+        clearTimeout(listeningAdvanceTimer);
+        listeningAdvanceTimer = null;
+      }
+      listeningLocked = false;
+      listeningCharacter = randomCharacter(listeningCharacter, practiceGroups[$('listen-group').value]);
+      listeningFailures = 0;
       $('listen-pattern').textContent = displayMorse(MORSE[listeningCharacter]);
-      $('guess').value = '';
       $('listen-repeat').disabled = false;
       setStatus('guess-status', 'What character was that?');
       playText(listeningCharacter, 'guess-status');
-    });
+    }
+    $('listen-new').addEventListener('click', startListeningCharacter);
     $('listen-repeat').addEventListener('click', () => playText(listeningCharacter, 'guess-status'));
     $('show-pattern').addEventListener('change', () => {
       $('listen-pattern').hidden = !$('show-pattern').checked;
       saveSetting('show-pattern');
     });
-    $('guess-form').addEventListener('submit', event => {
+    $('listen-group').addEventListener('change', () => {
+      saveSetting('listen-group');
+      startListeningCharacter();
+    });
+    document.addEventListener('keydown', event => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
+      const target = event.target;
+      if (target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+      if (!listeningCharacter || listeningLocked) return;
+      const guess = event.key.toUpperCase();
+      if (!/^[A-Z0-9]$/.test(guess)) return;
       event.preventDefault();
-      if (!listeningCharacter) { setStatus('guess-status', 'Choose a new character first.', true); return; }
-      const guess = $('guess').value.trim().toUpperCase();
-      if (!guess) { setStatus('guess-status', 'Enter a letter or number.', true); return; }
-      setStatus('guess-status', guess === listeningCharacter ? 'Correct! Try another character.' : 'Not quite. Listen again or show the answer.', guess !== listeningCharacter);
-    });
-    $('reveal').addEventListener('click', () => {
-      if (!listeningCharacter) { setStatus('guess-status', 'Choose a new character first.', true); return; }
-      setMorseStatus('guess-status', [`The answer is ${listeningCharacter}: `, { code: MORSE[listeningCharacter] }]);
-    });
+      event.stopImmediatePropagation();
+      if (guess === listeningCharacter) {
+        listeningFailures = 0;
+        listeningLocked = true;
+        setStatus('guess-status', 'Correct!');
+        listeningAdvanceTimer = setTimeout(startListeningCharacter, 700);
+      } else {
+        listeningFailures++;
+        if (listeningFailures >= 3) {
+          listeningLocked = true;
+          setMorseStatus('guess-status', [`The answer is ${listeningCharacter}: `, { code: MORSE[listeningCharacter] }]);
+          listeningAdvanceTimer = setTimeout(startListeningCharacter, 1800);
+        } else {
+          setStatus('guess-status', `Not quite. Try again (${listeningFailures} of 3).`, true);
+        }
+      }
+    }, true);
     $('practice-group').addEventListener('change', () => {
       calibrationRetryTarget = null;
       newKeyTarget();
