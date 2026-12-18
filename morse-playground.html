@@ -32,6 +32,7 @@
     .intro { margin: 8px 0 16px; }
     .hint { margin: 8px 0; font-size: .9rem; }
     label { display: block; font-weight: 700; }
+    label[for="message"] { margin-bottom: 8px; }
     textarea, input[type="text"], select { width: 100%; padding: 10px; border: 1px solid #aebdb3; border-radius: 6px; font: inherit; }
     .message-input { position: relative; }
     .message-input textarea, .message-highlight { width: 100%; min-height: 95px; padding: 10px; font: inherit; line-height: normal; white-space: pre-wrap; overflow-wrap: break-word; scrollbar-gutter: stable; }
@@ -43,6 +44,8 @@
     .morse { min-height: 52px; margin: 8px 0 16px; padding: 12px; border-radius: 7px; background: #f3f7f3; overflow-wrap: anywhere; white-space: pre-wrap; }
     .message-code { margin: 8px 0 16px; }
     .morse-symbols { font: 700 1.4rem/1.5 monospace; letter-spacing: .25em; }
+    .morse-word { display: inline-block; max-width: 100%; margin: 0 .6em .35em 0; padding: .2em .4em; border: 1px solid #aebdb3; border-radius: 8px; background: #e4eee8; vertical-align: middle; }
+    .morse-letter { display: inline-block; padding: 0 .25em; border-radius: 5px; background: #fff1d2; color: #593e11; }
     .morse-pattern { display: inline-block; padding: 0 .25em; border-radius: 5px; background: #fff1d2; color: #593e11; font-size: 1.2rem; letter-spacing: .2em; white-space: nowrap; vertical-align: middle; }
     #last-result:not(.error) .morse-pattern { background: #26d143; color: #315b3c; }
     #last-result.error .morse-pattern { background: #ff9c75; color: #823d31; }
@@ -130,7 +133,6 @@
       <p class="hint">Letters A–Z, numbers and common punctuation.</p>
       <details id="message-code" class="message-code" open>
         <summary>Morse code</summary>
-        <p class="hint">Morse uses · for a dot and — for a dash. Spaces create word gaps; below, / visually separates words, while typing / sends the punctuation code —··—·.</p>
         <div id="encoded" class="morse" aria-label="Morse code"></div>
       </details>
       <div class="buttons">
@@ -387,7 +389,18 @@
       if (playback && playback.feedbackId === 'play-status') stopPlayback('Stopped.');
       const result = encode($('message').value);
       if (result.code) {
-        $('encoded').replaceChildren(...result.code.split(/([ /]+)/).map(part => /^[.-]+$/.test(part) ? morseSpan(part) : part));
+        const words = result.code.split(' / ').map(wordCode => {
+          const word = document.createElement('span');
+          word.className = 'morse-word';
+          wordCode.split(' ').forEach((letterCode, letterIndex) => {
+            if (letterIndex) word.append('   ');
+            const letter = morseSpan(letterCode);
+            letter.classList.add('morse-letter');
+            word.append(letter);
+          });
+          return word;
+        });
+        $('encoded').replaceChildren(...words);
       } else {
         $('encoded').textContent = 'Your Morse code appears here.';
       }
@@ -409,12 +422,13 @@
         }
       }
       const words = text.toUpperCase().trim().split(/\s+/).filter(Boolean);
-      words.forEach((word, wordIndex) => {
-        if (wordIndex) $('encoded').append(' / ');
+      words.forEach(word => {
+        const wordGroup = document.createElement('span');
+        wordGroup.className = 'morse-word';
         [...word].forEach((character, characterIndex) => {
-          if (characterIndex) $('encoded').append(' ');
+          if (characterIndex) wordGroup.append('   ');
           const code = document.createElement('span');
-          code.className = 'morse-symbols';
+          code.className = 'morse-symbols morse-letter';
           const parts = [];
           [...MORSE[character]].forEach(symbol => {
             const part = document.createElement('span');
@@ -422,10 +436,11 @@
             code.append(part);
             parts.push(part);
           });
-          $('encoded').append(code);
+          wordGroup.append(code);
           codes.push(code);
           symbols.push(parts);
         });
+        $('encoded').append(wordGroup);
       });
       $('message-highlight').hidden = false;
       $('message-input').classList.add('playing');
