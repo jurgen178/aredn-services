@@ -601,7 +601,7 @@ static const char BOARD_PAGE[] PROGMEM = R"AREDNHTML(
   <header class="topbar">
     <div class="topbar-inner">
       <div>
-        <p class="header-label"><a class="header-label-link" href="/" title="Open the AREDN services portal">AREDN · Local message service</a></p>
+        <p class="header-label"><a class="header-label-link" href="/" title="Open the AREDN services portal">AREDN · Local services</a></p>
         <h1>Message Board</h1>
         <p class="intro">Short updates for everyone on the network.</p>
         <p class="experimental-note">EXPERIMENTAL ESP32 WEB SERVICE · <a href="https://github.com/jurgen178/aredn-services" target="_blank" rel="noopener noreferrer">Project on GitHub</a></p>

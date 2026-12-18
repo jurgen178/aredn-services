@@ -11,12 +11,19 @@
     body { min-width: 320px; margin: 0; background-image: radial-gradient(#cbd5cc 0.65px, transparent 0.65px); background-size: 16px 16px; }
     header { padding: 32px 20px; color: #f6f7f2; background: #173b33; border-bottom: 5px solid #c55b36; }
     .wrap { width: min(900px, 100%); margin: 0 auto; }
+    .header-label, .experimental-note { display: none; }
+    .controller-page .header-label, .controller-page .experimental-note { display: block; }
     .header-label { margin: 0 0 7px; color: #c8d9ce; font-size: .76rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+    .header-label-link { color: inherit; text-decoration: none; }
+    .header-label-link:hover, .header-label-link:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+    .header-label-link:focus-visible { outline: 2px solid #e2a34c; outline-offset: 3px; }
     h1 { margin: 0; font-size: clamp(1.9rem, 7vw, 2.7rem); }
     header .subtitle { margin: 10px 0 0; color: #d8e3dc; line-height: 1.5; }
+    header .experimental-note { margin: 8px 0 0; color: #e2a34c; font-size: .72rem; line-height: 1.35; }
+    .experimental-note a { color: inherit; }
     main { padding: 28px 20px; }
     .panel { margin-bottom: 20px; padding: 22px; border: 1px solid #d7ded7; border-radius: 14px; background: #fff; box-shadow: 0 8px 24px rgb(23 39 34 / 7%); }
-    h2 { margin: 0; color: #173b33; font-size: 1.35rem; }
+    h2, .reference summary { margin: 0; padding-left: 12px; border-left: 4px solid #c55b36; color: #173b33; font-size: 1.5rem; line-height: 1.2; }
     h3 { margin: 0 0 8px; color: #173b33; font-size: 1.05rem; }
     p { line-height: 1.5; }
     .intro, .hint { color: #5c6e66; }
@@ -32,6 +39,7 @@
     input[type="text"] { min-height: 44px; }
     textarea:focus-visible, input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible { outline: 3px solid #c55b36; outline-offset: 2px; }
     .morse { min-height: 52px; margin: 8px 0 16px; padding: 12px; border-radius: 7px; background: #f3f7f3; overflow-wrap: anywhere; white-space: pre-wrap; }
+    .message-code { margin: 8px 0 16px; }
     .morse-symbols { font: 700 1.4rem/1.5 monospace; letter-spacing: .25em; }
     .morse-pattern { display: inline-block; padding: 0 .25em; border-radius: 5px; background: #fff1d2; color: #593e11; font-size: 1.2rem; letter-spacing: .2em; white-space: nowrap; vertical-align: middle; }
     #last-result:not(.error) .morse-pattern { background: #26d143; color: #315b3c; }
@@ -66,9 +74,11 @@
     .current-character { color: #172722; background: #ffe19a; border-radius: 3px; }
     .current-symbol { color: #fff; background: #a2382d; border-radius: 3px; }
     [hidden] { display: none !important; }
-    details summary { color: #173b33; cursor: pointer; font-weight: 700; }
+    details summary { color: #173b33; cursor: pointer; font-weight: 700; list-style-position: inside; }
     .table { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr)); gap: 6px; margin-top: 16px; }
-    .table div { display: flex; justify-content: space-between; gap: 10px; padding: 8px; border-radius: 6px; background: #f3f7f3; }
+    .table button { display: flex; justify-content: space-between; gap: 10px; padding: 8px; border-radius: 6px; background: #f3f7f3; color: #172722; text-align: left; }
+    .table button:hover { background: #e4eee8; }
+    .table button.reference-playing { background: #ffe19a; }
     @media (max-width: 380px) {
       .pattern-control label { font-size: .9rem; }
       .pattern-control { column-gap: 4px; }
@@ -76,19 +86,25 @@
     }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; } }
   </style>
+  <script data-page-context>
+    if (['http:', 'https:'].includes(window.location.protocol) &&
+        window.location.pathname === '/morse-playground') {
+      document.documentElement.classList.add('controller-page');
+    }
+  </script>
 </head>
 <body>
   <header>
     <div class="wrap">
-      <p class="header-label">Listen · Signal · Learn</p>
+      <p id="portal-header" class="header-label"><a class="header-label-link" href="/" title="Open the AREDN services portal">AREDN · Local services</a></p>
       <h1>Morse Playground</h1>
       <p class="subtitle">Listen, practice, and learn Morse code. No radio or internet connection required.</p>
+      <p class="experimental-note">EXPERIMENTAL ESP32 WEB SERVICE · <a href="https://github.com/jurgen178/aredn-services" target="_blank" rel="noopener noreferrer">Project on GitHub</a></p>
     </div>
   </header>
   <main class="wrap">
     <section class="panel" aria-labelledby="settings-title">
       <h2 id="settings-title">Settings</h2>
-      <p class="hint">Speed applies to playback and fixed-speed practice; sound applies everywhere. Each light has its own switch, even during playback. Turn off lights if flashing bothers you.</p>
       <div class="controls">
         <label for="wpm">Speed: <output id="speed">15</output> WPM</label>
         <input id="wpm" type="range" min="5" max="30" value="15">
@@ -107,8 +123,12 @@
         <div id="message-highlight" class="message-highlight" aria-hidden="true" hidden></div>
         <textarea id="message" maxlength="500" spellcheck="false">CQ CQ DE AREDN</textarea>
       </div>
-      <p class="hint">Letters A–Z, numbers and common punctuation. Morse uses · for a dot and — for a dash. Spaces create word gaps; below, / visually separates words, while typing / sends the punctuation code —··—·.</p>
-      <div id="encoded" class="morse" aria-label="Morse code"></div>
+      <p class="hint">Letters A–Z, numbers and common punctuation.</p>
+      <details id="message-code" class="message-code" open>
+        <summary>Morse code</summary>
+        <p class="hint">Morse uses · for a dot and — for a dash. Spaces create word gaps; below, / visually separates words, while typing / sends the punctuation code —··—·.</p>
+        <div id="encoded" class="morse" aria-label="Morse code"></div>
+      </details>
       <div class="buttons">
         <button id="play" type="button">Send message</button>
         <button id="stop" type="button" class="secondary" disabled>Stop</button>
@@ -193,10 +213,11 @@
     </section>
 
     <section class="panel">
-      <details>
+      <details class="reference">
         <summary>Morse code reference</summary>
-        <p class="hint">International Morse code. A dot is one time unit, a dash is three.</p>
+        <p class="hint">International Morse code. A dot is one time unit, a dash is three. Select a character to play its pattern.</p>
         <div id="reference" class="table"></div>
+        <p id="reference-status" class="status" role="status" aria-live="polite"></p>
       </details>
     </section>
   </main>
@@ -229,9 +250,12 @@
     let straightStarted = null;
     let straightTone = null;
     let autoUnit = null;
+    let autoDashRatio = null;
     let autoThresholdFactor = null;
     let autoSamples = [];
     let autoDurations = [];
+    let autoAmbiguousFailures = 0;
+    let calibrationRetryTarget = null;
     let interSymbolGap = null;
     let lastSignalEnd = null;
     const straightSources = new Set();
@@ -293,6 +317,7 @@
     const savedSettings = {
       wpm: { valid: value => /^(?:[5-9]|[12][0-9]|30)$/.test(value) },
       sound: { checkbox: true },
+      'message-code': { booleanProperty: 'open' },
       'send-light': { checkbox: true },
       'listen-light': { checkbox: true },
       'show-pattern': { checkbox: true },
@@ -322,10 +347,11 @@
         for (const [id, setting] of Object.entries(savedSettings)) {
           const value = window.localStorage.getItem(`morse-playground-${setting.key || id}`);
           if (value === null) continue;
-          const valid = setting.checkbox ? value === 'true' || value === 'false'
+          const booleanProperty = setting.checkbox ? 'checked' : setting.booleanProperty;
+          const valid = booleanProperty ? value === 'true' || value === 'false'
             : setting.values ? setting.values.includes(value) : setting.valid(value);
           if (!valid) { invalidSettings.add(id); continue; }
-          if (setting.checkbox) $(id).checked = value === 'true';
+          if (booleanProperty) $(id)[booleanProperty] = value === 'true';
           else $(id).value = value;
         }
       } catch (error) {
@@ -338,7 +364,8 @@
     function saveSetting(id) {
       const setting = savedSettings[id];
       try {
-        const value = setting.checkbox ? String($(id).checked) : $(id).value;
+        const booleanProperty = setting.checkbox ? 'checked' : setting.booleanProperty;
+        const value = booleanProperty ? String($(id)[booleanProperty]) : $(id).value;
         window.localStorage.setItem(`morse-playground-${setting.key || id}`, value);
         invalidSettings.delete(id);
         unsavedSettings.delete(id);
@@ -431,8 +458,12 @@
           active.oscillator.disconnect();
           active.gain.disconnect();
         }
-        $(active.lampId).classList.remove('on');
+        if (active.lampId) $(active.lampId).classList.remove('on');
         if (active.stopId) $(active.stopId).disabled = true;
+        if (active.reference) {
+          active.reference.item.classList.remove('reference-playing');
+          active.reference.symbols.forEach(symbol => symbol.classList.remove('current-symbol'));
+        }
         if (active.feedbackId === 'play-status') {
           $('message-input').classList.remove('playing');
           $('message-highlight').hidden = true;
@@ -445,16 +476,17 @@
       }
     }
 
-    async function playText(text, feedbackId = 'play-status', onFinish = null) {
+    async function playText(text, feedbackId = 'play-status', onFinish = null, reference = null) {
       if (feedbackId !== 'key-status') cancelKeyInput();
       stopPlayback('Stopped.');
       const version = playbackVersion;
       const result = encode(text);
       if (!result.code) { setStatus(feedbackId, 'Enter a message first.', true); return false; }
       if (result.unsupported.length) { setStatus(feedbackId, `Unsupported characters: ${result.unsupported.join(' ')}`, true); return false; }
-      const sound = $('sound').checked;
-      const lightId = feedbackId === 'guess-status' ? 'listen-light' : feedbackId === 'key-status' ? 'key-light' : 'send-light';
-      if (!sound && !$(lightId).checked) { setStatus(feedbackId, 'Turn on sound or this light first.', true); return false; }
+      let sound = $('sound').checked;
+      let soundError = '';
+      const lightId = reference ? null : feedbackId === 'guess-status' ? 'listen-light' : feedbackId === 'key-status' ? 'key-light' : 'send-light';
+      if (!sound && !reference && !$(lightId).checked) { setStatus(feedbackId, 'Turn on sound or this light first.', true); return false; }
       if (sound) {
         try {
           const AudioContext = window.AudioContext || window.webkitAudioContext;
@@ -463,56 +495,80 @@
           if (audioContext.state !== 'running') await audioContext.resume();
           if (audioContext.state !== 'running') throw new Error('Audio could not be started');
         } catch (error) {
-          if (version === playbackVersion) setStatus(feedbackId, `Sound unavailable: ${error.message}. Try screen light instead.`, true);
-          return false;
+          if (version !== playbackVersion) return false;
+          if (!reference) {
+            setStatus(feedbackId, `Sound unavailable: ${error.message}. Try screen light instead.`, true);
+            return false;
+          }
+          sound = false;
+          soundError = `Sound unavailable: ${error.message}. Showing the pattern instead.`;
         }
       }
       if (version !== playbackVersion || (feedbackId === 'play-status' && $('message').value !== text)) return false;
       const timeline = makeTimeline(text, Number($('wpm').value));
       const active = {
-        timers: [], oscillator: null, gain: null, feedbackId, lightId, onFinish, signaling: false,
-        lampId: feedbackId === 'guess-status' ? 'listen-lamp' : feedbackId === 'key-status' ? 'key-lamp' : 'send-lamp',
-        stopId: feedbackId === 'guess-status' ? 'listen-stop' : feedbackId === 'key-status' ? null : 'stop'
+        timers: [], oscillator: null, gain: null, feedbackId, lightId, onFinish, signaling: false, reference,
+        lampId: reference ? null : feedbackId === 'guess-status' ? 'listen-lamp' : feedbackId === 'key-status' ? 'key-lamp' : 'send-lamp',
+        stopId: reference ? null : feedbackId === 'guess-status' ? 'listen-stop' : feedbackId === 'key-status' ? null : 'stop'
       };
       playback = active;
       if (feedbackId === 'play-status') active.preview = renderPlaying(text);
+      if (reference) reference.item.classList.add('reference-playing');
       if (active.stopId) $(active.stopId).disabled = false;
-      if (feedbackId !== 'key-status') setStatus(feedbackId, 'Playing.');
+      if (feedbackId !== 'key-status') setStatus(feedbackId, soundError || 'Playing.', !!soundError);
       const lead = sound ? (feedbackId === 'key-status' ? 0.005 : 0.08) : 0;
       active.endTime = performance.now() + (lead + timeline.duration) * 1000;
       if (sound) {
-        const oscillator = audioContext.createOscillator();
-        const gain = audioContext.createGain();
-        const start = audioContext.currentTime + lead;
-        oscillator.frequency.value = 600;
-        gain.gain.setValueAtTime(0, audioContext.currentTime);
-        timeline.events.forEach(event => {
-          const on = start + event.start;
-          const off = on + event.duration;
-          gain.gain.setValueAtTime(0, on);
-          gain.gain.linearRampToValueAtTime(0.18, on + 0.005);
-          gain.gain.setValueAtTime(0.18, off - 0.005);
-          gain.gain.linearRampToValueAtTime(0, off);
-        });
-        oscillator.connect(gain);
-        gain.connect(audioContext.destination);
-        oscillator.start();
-        active.oscillator = oscillator;
-        active.gain = gain;
+        let oscillator = null, gain = null;
+        try {
+          oscillator = audioContext.createOscillator();
+          gain = audioContext.createGain();
+          const start = audioContext.currentTime + lead;
+          oscillator.frequency.value = 600;
+          gain.gain.setValueAtTime(0, audioContext.currentTime);
+          timeline.events.forEach(event => {
+            const on = start + event.start;
+            const off = on + event.duration;
+            gain.gain.setValueAtTime(0, on);
+            gain.gain.linearRampToValueAtTime(0.18, on + 0.005);
+            gain.gain.setValueAtTime(0.18, off - 0.005);
+            gain.gain.linearRampToValueAtTime(0, off);
+          });
+          oscillator.connect(gain);
+          gain.connect(audioContext.destination);
+          oscillator.start();
+          active.oscillator = oscillator;
+          active.gain = gain;
+        } catch (error) {
+          if (oscillator) oscillator.disconnect();
+          if (gain) gain.disconnect();
+          if (!reference) {
+            stopPlayback();
+            setStatus(feedbackId, `Sound unavailable: ${error.message}. Try screen light instead.`, true);
+            return false;
+          }
+          setStatus(feedbackId, `Sound unavailable: ${error.message}. Showing the pattern instead.`, true);
+        }
       }
       timeline.events.forEach(event => {
         active.timers.push(setTimeout(() => {
           active.signaling = true;
           updateLight(active);
           if (active.preview) markPlaying(active.preview, event);
+          if (reference) reference.symbols[event.symbolIndex].classList.add('current-symbol');
         }, (lead + event.start) * 1000));
-        active.timers.push(setTimeout(() => { active.signaling = false; updateLight(active); }, (lead + event.start + event.duration) * 1000));
+        active.timers.push(setTimeout(() => {
+          active.signaling = false;
+          updateLight(active);
+          if (reference) reference.symbols[event.symbolIndex].classList.remove('current-symbol');
+        }, (lead + event.start + event.duration) * 1000));
       });
       active.timers.push(setTimeout(() => stopPlayback('Finished.', true), (lead + timeline.duration) * 1000));
       return true;
     }
 
     function updateLight(active) {
+      if (!active.lampId) return;
       $(active.lampId).classList.toggle('on', active.signaling && $(active.lightId).checked);
     }
 
@@ -539,15 +595,32 @@
       if (!keyed) { cancelAttemptTimer(); return; }
       const target = targetCharacter;
       const answer = keyed;
-      const correct = keyed === MORSE[target];
-      if (autoTiming()) updateAutoTiming(MORSE[target], correct);
+      const expected = MORSE[target];
+      const correct = keyed === expected;
+      let recalibrate = false;
+      if (autoTiming()) {
+        updateAutoTiming(expected, correct);
+        const ambiguous = !correct && autoDurations.length === expected.length &&
+          [...expected].every(symbol => symbol === expected[0]);
+        autoAmbiguousFailures = ambiguous ? autoAmbiguousFailures + 1 : 0;
+        recalibrate = autoAmbiguousFailures >= 3;
+      }
       if (correct) {
         newKeyTarget();
+      } else if (recalibrate) {
+        calibrationRetryTarget = target;
+        autoUnit = null;
+        autoDashRatio = null;
+        autoThresholdFactor = null;
+        interSymbolGap = null;
+        newKeyTarget();
+        updateStraightTiming();
       } else resetKey();
       const parts = correct ?
         [`${target}: Correct `, { code: answer }] :
-        [`${target}: Sent `, { code: answer }, '; expected ', { code: MORSE[target] }];
+        [`${target}: Sent `, { code: answer }, '; expected ', { code: expected }];
       setMorseStatus('last-result', parts, !correct);
+      if (recalibrate) setStatus('key-status', 'Auto needs to recalibrate. Send R, then retry the same character.');
     }
 
     function scheduleAttempt(deadline) {
@@ -623,10 +696,11 @@
       $('key-code').textContent = autoTiming() && autoUnit === null ? 'Measuring speed...' : 'No signals yet';
       setStatus('key-status', '');
     }
-    function newKeyTarget() {
+    function newKeyTarget(retryTarget = null) {
       const measuring = autoTiming() && autoUnit === null;
       if (measuring) autoSamples = [];
-      targetCharacter = measuring ? 'R' : randomCharacter(targetCharacter, practiceGroups[$('practice-group').value]);
+      autoAmbiguousFailures = 0;
+      targetCharacter = measuring ? 'R' : retryTarget || randomCharacter(targetCharacter, practiceGroups[$('practice-group').value]);
       $('target').textContent = targetCharacter;
       $('calibration-pattern').hidden = !measuring;
       resetKey();
@@ -646,13 +720,16 @@
       const gaps = [dash.gap, last.gap].filter(value =>
         value !== null && Number.isFinite(value) && value > 0);
       interSymbolGap = gaps.length
-        ? gaps.reduce((total, value) => total + value, 0) / gaps.length
+        ? Math.min(4 * dot, gaps.reduce((total, value) => total + value, 0) / gaps.length)
         : null;
       autoUnit = dot;
+      autoDashRatio = dash.duration / dot;
       autoThresholdFactor = (dot + Math.min(dash.duration, 3 * dot)) / (2 * dot);
       autoSamples = [];
       updateStraightTiming();
-      newKeyTarget();
+      const retryTarget = calibrationRetryTarget;
+      calibrationRetryTarget = null;
+      newKeyTarget(retryTarget);
     }
 
     function updateAutoTiming(expected, correct) {
@@ -668,11 +745,12 @@
           Math.max(...dots) > 2 * Math.min(...dots) ||
           Math.max(...dashes) > 2 * Math.min(...dashes))) return;
       const samples = autoDurations.map((duration, index) =>
-        Math.max(autoUnit / 2, Math.min(2 * autoUnit, duration / (expected[index] === '.' ? 1 : 3))));
+        Math.max(autoUnit / 2, Math.min(2 * autoUnit, duration / (expected[index] === '.' ? 1 : autoDashRatio))));
       autoUnit = 0.9 * autoUnit + 0.1 * average(samples);
       if (dot !== null && dash !== null && dash >= 1.5 * dot) {
         const factor = (1 + Math.min(dash / dot, 3)) / 2;
         autoThresholdFactor = 0.9 * autoThresholdFactor + 0.1 * factor;
+        autoDashRatio = 0.9 * autoDashRatio + 0.1 * Math.min(dash / dot, 6);
       }
       updateStraightTiming();
     }
@@ -686,9 +764,9 @@
 
     function characterGapMs(unit, useLearnedGap = false) {
       const expected = MORSE[targetCharacter];
-      if (expected.startsWith(keyed) && keyed.length < expected.length) {
+      if (keyed !== expected && keyed.length < 6) {
         const learnedGap = useLearnedGap && interSymbolGap !== null
-          ? 2 * interSymbolGap
+          ? 2 * Math.min(interSymbolGap, 4 * unit)
           : 0;
         return Math.max(5 * unit, learnedGap);
       }
@@ -730,7 +808,7 @@
           gap: lastSignalEnd === null ? null : time - lastSignalEnd,
           threshold: autoTiming() && autoThresholdFactor !== null ? autoThresholdFactor * unit : 2 * unit
         };
-        setStatus('key-status', '');
+        if (!calibrationRetryTarget) setStatus('key-status', '');
         $('straight').classList.add('pressed');
         $('key-lamp').classList.toggle('on', $('key-light').checked);
         if ($('sound').checked) startStraightTone(++inputVersion);
@@ -758,9 +836,10 @@
       const expected = MORSE[targetCharacter];
       if (gap !== null && previousKeyed && expected.startsWith(previousKeyed) &&
           previousKeyed.length < expected.length && expected.startsWith(keyed)) {
+        const observedGap = Math.min(gap, 4 * unit);
         interSymbolGap = interSymbolGap === null
-          ? gap
-          : 0.9 * interSymbolGap + 0.1 * gap;
+          ? observedGap
+          : 0.9 * interSymbolGap + 0.1 * observedGap;
       }
       lastSignalEnd = end;
       scheduleAttempt(end + characterGapMs(unit, true));
@@ -868,13 +947,16 @@
       setMorseStatus('guess-status', [`The answer is ${listeningCharacter}: `, { code: MORSE[listeningCharacter] }]);
     });
     $('practice-group').addEventListener('change', () => {
+      calibrationRetryTarget = null;
       newKeyTarget();
       saveSetting('practice-group');
     });
     $('timing-mode').addEventListener('change', () => {
       autoUnit = null;
+      autoDashRatio = null;
       autoThresholdFactor = null;
       autoSamples = [];
+      calibrationRetryTarget = null;
       interSymbolGap = null;
       lastSignalEnd = null;
       setStatus('last-result', '');
@@ -896,6 +978,8 @@
       updateStraightTiming();
     }
     $('key-mode').addEventListener('change', () => {
+      calibrationRetryTarget = null;
+      autoAmbiguousFailures = 0;
       updateKeyMode();
       saveSetting('key-mode');
     });
@@ -988,16 +1072,30 @@
       }
     });
     Object.entries(MORSE).forEach(([character, code]) => {
-      const item = document.createElement('div');
+      const item = document.createElement('button');
       const label = document.createElement('strong');
       const symbols = document.createElement('code');
+      item.type = 'button';
+      item.setAttribute('aria-label', `Play ${character} in Morse code`);
       label.textContent = character;
       symbols.className = 'morse-symbols';
-      symbols.textContent = displayMorse(code);
+      const parts = [...code].map(symbol => {
+        const part = document.createElement('span');
+        part.textContent = displayMorse(symbol);
+        return part;
+      });
+      symbols.append(...parts);
       item.append(label, symbols);
+      item.addEventListener('click', () => playText(character, 'reference-status', null, { item, symbols: parts }));
       $('reference').append(item);
     });
     loadSettings();
+    let messageCodeOpen = $('message-code').open;
+    $('message-code').addEventListener('toggle', () => {
+      if ($('message-code').open === messageCodeOpen) return;
+      messageCodeOpen = $('message-code').open;
+      saveSetting('message-code');
+    });
     updateMessage();
     $('speed').textContent = $('wpm').value;
     $('listen-pattern').hidden = !$('show-pattern').checked;

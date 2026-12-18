@@ -32,7 +32,7 @@ static const char SETUP_PAGE[] PROGMEM = R"AREDN_SETUP(
 <body>
   <header>
     <div class="header-inner">
-      <p class="header-label">AREDN · Device configuration</p>
+      <p class="header-label">AREDN · Local services</p>
       <h1>Setup</h1>
       <p>Choose what you want to configure on this server.</p>
     </div>

@@ -9,11 +9,24 @@ const header = fs.readFileSync(path.join(root, 'MorsePlaygroundPage.h'), 'utf8')
 assert.equal(header.split('R"AREDN_MORSE(')[1].split(')AREDN_MORSE";')[0], html,
   'Regenerate MorsePlaygroundPage.h from the standalone HTML');
 assert.match(html, /<option value="auto" selected>Auto<\/option>/, 'Auto is the default timing mode');
+assert.match(html, /<a class="header-label-link" href="\/"[^>]*>AREDN · Local services<\/a>/,
+  'the header links to the services portal');
+assert.match(html, /<p class="experimental-note">EXPERIMENTAL ESP32 WEB SERVICE · <a href="https:\/\/github\.com\/jurgen178\/aredn-services" target="_blank" rel="noopener noreferrer">Project on GitHub<\/a><\/p>/,
+  'the controller page links to the project');
+assert.match(html, /\.header-label, \.experimental-note \{ display: none; \}/,
+  'the experimental note is hidden by default');
+assert.match(html, /\.controller-page \.header-label, \.controller-page \.experimental-note \{ display: block; \}/,
+  'the experimental note is shown on the controller page');
+assert.ok(html.indexOf('<script data-page-context>') < html.indexOf('<body>'),
+  'the page context is determined before the header can be rendered');
+assert.match(html, /<details id="message-code" class="message-code" open>\s*<summary>Morse code<\/summary>[\s\S]*?<div id="encoded"/,
+  'the message Morse code is expanded by default');
 assert.match(fs.readFileSync(path.join(root, 'aredn-services.ino'), 'utf8'), /server\.on\("\/morse-playground", HTTP_GET/);
 assert.match(fs.readFileSync(path.join(root, 'ServicePage.h'), 'utf8'), /href="\/morse-playground"/);
 assert.doesNotMatch(fs.readFileSync(path.join(root, 'ToolsPage.h'), 'utf8'), /href="\/morse-playground"/);
 
-function createEnvironment({ suspendedAudio = false, timingMode = 'fixed', storage = new Map(), storageError = null } = {}) {
+function createEnvironment({ suspendedAudio = false, timingMode = 'fixed', storage = new Map(), storageError = null,
+  location = { protocol: 'file:', pathname: '/C:/Arduino/aredn-services/morse-playground.html' } } = {}) {
   const elements = new Map();
   const listeners = {};
   const timers = new Map();
@@ -25,7 +38,7 @@ function createEnvironment({ suspendedAudio = false, timingMode = 'fixed', stora
       const classes = new Set();
       let text = '';
       return {
-        id, value: '', checked: false, disabled: false, hidden: false, handlers: {}, children: [],
+        id, value: '', checked: false, disabled: false, hidden: false, handlers: {}, children: [], attributes: {},
         get textContent() {
           return text + this.children.map(child => typeof child === 'string' ? child : child.textContent).join('');
         },
@@ -36,6 +49,7 @@ function createEnvironment({ suspendedAudio = false, timingMode = 'fixed', stora
           contains: name => classes.has(name)
         },
         addEventListener(type, fn) { this.handlers[type] = fn; },
+        setAttribute(name, value) { this.attributes[name] = value; },
         append(...children) { this.children.push(...children); },
         replaceChildren(...children) { text = ''; this.children = children; },
         focus() { this.focused = true; }, closest(selector) { return selector === 'button' ? this : null; },
@@ -51,6 +65,7 @@ function createEnvironment({ suspendedAudio = false, timingMode = 'fixed', stora
   element('key-mode').value = 'straight';
   element('timing-mode').value = timingMode;
   element('practice-group').value = 'letters';
+  element('message-code').open = true;
   element('listen-pattern').hidden = true;
   element('sound').checked = true;
   for (const id of ['send-light', 'listen-light', 'key-light']) element(id).checked = true;
@@ -74,7 +89,8 @@ function createEnvironment({ suspendedAudio = false, timingMode = 'fixed', stora
     }
   }
   const document = {
-    hidden: false, getElementById: element, createElement: () => makeElement(''),
+    hidden: false, documentElement: makeElement('html'),
+    getElementById: element, createElement: () => makeElement(''),
     addEventListener(type, fn) { listeners[type] = fn; }
   };
   const localStorage = {
@@ -88,11 +104,12 @@ function createEnvironment({ suspendedAudio = false, timingMode = 'fixed', stora
     }
   };
   const context = vm.createContext({
-    document, window: { AudioContext, localStorage, addEventListener(type, fn) { listeners[`window-${type}`] = fn; } },
+    document, window: { AudioContext, localStorage, location, addEventListener(type, fn) { listeners[`window-${type}`] = fn; } },
     performance: { now: () => now },
     setTimeout(fn, delay) { const id = ++nextTimer; timers.set(id, { fn, time: now + delay }); return id; },
     clearTimeout(id) { timers.delete(id); }, console
   });
+  vm.runInContext(html.match(/<script data-page-context>([\s\S]*?)<\/script>/)[1], context);
   vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
   return {
     element, document, listeners, timers, audio: () => audio, resumeAudio: () => resumeAudio(),
@@ -119,6 +136,16 @@ function createEnvironment({ suspendedAudio = false, timingMode = 'fixed', stora
 async function main() {
   const env = createEnvironment();
   const { element, run } = env;
+  assert.equal(env.document.documentElement.classList.contains('controller-page'), false,
+    'the local HTML hides the services portal link');
+  for (const protocol of ['http:', 'https:']) {
+    const device = createEnvironment({ location: { protocol, pathname: '/morse-playground' } });
+    assert.equal(device.document.documentElement.classList.contains('controller-page'), true,
+      'the controller route shows the services portal link');
+    const standalone = createEnvironment({ location: { protocol, pathname: '/morse-playground.html' } });
+    assert.equal(standalone.document.documentElement.classList.contains('controller-page'), false,
+      'a served HTML file hides the portal link');
+  }
   assert.equal(element('auto-speed').textContent, '15 WPM', 'fixed WPM is visible beside the exercise');
   const expectedCodes = {
     A: '.-', B: '-...', C: '-.-.', D: '-..', E: '.', F: '..-.', G: '--.', H: '....', I: '..',
@@ -138,7 +165,83 @@ async function main() {
     assert.equal(run(`MORSE[${JSON.stringify(character)}]`), code);
     assert.equal(item.children[1].className, 'morse-symbols');
     assert.equal(item.children[1].textContent, code.replace(/\./g, '·').replace(/-/g, '—'));
+    assert.equal(item.attributes['aria-label'], `Play ${character} in Morse code`);
   }
+  const referencePlayer = createEnvironment();
+  referencePlayer.element('sound').checked = false;
+  referencePlayer.element('send-light').checked = false;
+  referencePlayer.element('wpm').value = '20';
+  const referenceA = referencePlayer.element('reference').children.find(item => item.children[0].textContent === 'A');
+  const referenceT = referencePlayer.element('reference').children.find(item => item.children[0].textContent === 'T');
+  await referenceA.handlers.click();
+  await referencePlayer.advance(0);
+  assert.equal(referenceA.classList.contains('reference-playing'), true);
+  assert.equal(referenceA.children[1].children[0].classList.contains('current-symbol'), true);
+  await referencePlayer.advance(60);
+  assert.equal(referenceA.children[1].children[0].classList.contains('current-symbol'), false,
+    'the dot is highlighted for one unit, including when sound and the send light are off');
+  await referencePlayer.advance(60);
+  assert.equal(referenceA.children[1].children[1].classList.contains('current-symbol'), true);
+  await referencePlayer.advance(179);
+  assert.equal(referenceA.children[1].children[1].classList.contains('current-symbol'), true);
+  await referencePlayer.advance(1);
+  assert.equal(referenceA.children[1].children[1].classList.contains('current-symbol'), false);
+  assert.equal(referenceA.classList.contains('reference-playing'), false,
+    'the reference highlight is cleared when playback finishes');
+  await referenceA.handlers.click();
+  await referencePlayer.advance(0);
+  await referenceT.handlers.click();
+  await referencePlayer.advance(0);
+  assert.equal(referenceA.classList.contains('reference-playing'), false);
+  assert.equal(referenceA.children[1].children[0].classList.contains('current-symbol'), false);
+  assert.equal(referenceT.children[1].children[0].classList.contains('current-symbol'), true,
+    'selecting another character cancels the previous animation');
+  referencePlayer.document.hidden = true;
+  referencePlayer.listeners.visibilitychange();
+  assert.equal(referenceT.classList.contains('reference-playing'), false);
+  assert.equal(referencePlayer.timers.size, 0, 'hiding the page stops reference playback');
+
+  const audibleReference = createEnvironment();
+  audibleReference.element('send-light').checked = false;
+  const audibleA = audibleReference.element('reference').children.find(item => item.children[0].textContent === 'A');
+  await audibleA.handlers.click();
+  assert.equal(audibleReference.audio().oscillator.frequency.value, 600);
+  assert.equal(audibleReference.audio().events.length, 9, 'the reference uses the same tone timeline');
+  await audibleReference.advance(80);
+  assert.equal(audibleA.children[1].children[0].classList.contains('current-symbol'), true);
+  audibleReference.element('message').value = 'E';
+  await audibleReference.element('play').handlers.click();
+  assert.equal(audibleA.classList.contains('reference-playing'), false,
+    'starting another playback clears the reference highlight');
+  assert.equal(audibleReference.audio().oscillator.frequency.value, 600);
+  audibleReference.element('stop').handlers.click();
+
+  const unavailableReference = createEnvironment();
+  unavailableReference.run('window.AudioContext = undefined; window.webkitAudioContext = undefined');
+  const unavailableA = unavailableReference.element('reference').children.find(item => item.children[0].textContent === 'A');
+  await unavailableA.handlers.click();
+  await unavailableReference.advance(0);
+  assert.equal(unavailableA.children[1].children[0].classList.contains('current-symbol'), true);
+  assert.match(unavailableReference.element('reference-status').textContent, /Sound unavailable.*Showing the pattern/);
+  await unavailableReference.advance(400);
+  assert.equal(unavailableA.classList.contains('reference-playing'), false);
+  assert.match(unavailableReference.element('reference-status').textContent, /Sound unavailable/,
+    'the audio error remains visible after the visual playback');
+
+  const failedTone = createEnvironment();
+  failedTone.run(`window.AudioContext = class {
+    constructor() { this.state = 'running'; }
+    createOscillator() { throw new Error('Audio device failed'); }
+  }`);
+  const failedToneT = failedTone.element('reference').children.find(item => item.children[0].textContent === 'T');
+  await failedToneT.handlers.click();
+  await failedTone.advance(80);
+  assert.equal(failedToneT.children[1].children[0].classList.contains('current-symbol'), true);
+  assert.match(failedTone.element('reference-status').textContent, /Audio device failed/);
+  await failedTone.advance(240);
+  assert.equal(failedToneT.classList.contains('reference-playing'), false,
+    'visual playback also completes if oscillator creation fails');
+
   element('message').value = 'F. -';
   element('message').handlers.input();
   assert.equal(element('encoded').textContent, '··—· ·—·—·— / —····—');
@@ -307,7 +410,7 @@ async function main() {
   env.listeners.keydown(event(' ', 'Space'));
   await env.advance(50);
   env.listeners.keyup(event(' ', 'Space'));
-  await env.advance(179);
+  await env.advance(299);
   assert.equal(element('last-result').textContent, '',
     'an impossible prefix does not advance before the character pause');
   assert.equal(run('targetCharacter'), 'E');
@@ -329,7 +432,7 @@ async function main() {
   env.listeners.keydown(event(' ', 'Space'));
   await env.advance(150);
   env.listeners.keyup(event(' ', 'Space'));
-  env.elapseWithoutTimers(181);
+  env.elapseWithoutTimers(301);
   env.listeners.keydown(event(' ', 'Space'));
   assert.equal(element('last-result').textContent, 'A: Sent —; expected ·—',
     'a delayed timer is settled before the next press');
@@ -638,7 +741,7 @@ async function main() {
   calibrated.listeners.keydown(calibrationEvent);
   await calibrated.advance(99);
   calibrated.listeners.keyup(calibrationEvent);
-  await calibrated.advance(240);
+  await calibrated.advance(640);
   assert.equal(calibrated.element('last-result').textContent, 'T: Sent ·; expected —');
   assert.equal(calibrated.run('targetCharacter'), 'T', 'Auto keeps the target after a failed attempt');
   assert.equal(calibrated.run('autoUnit'), 80, 'a borderline misclassification does not alter Auto speed');
@@ -664,6 +767,126 @@ async function main() {
   assert.equal(calibrated.element('last-result').textContent, 'P: Correct ·——·',
     'Auto accepts a complete character with dynamically learned symbol spacing');
 
+  const shortDashes = createEnvironment({ timingMode: 'auto' });
+  shortDashes.element('sound').checked = false;
+  const shortDashEvent = event(' ', 'Space', shortDashes.element('page'));
+  async function shortDashPress(duration) {
+    shortDashes.listeners.keydown(shortDashEvent);
+    await shortDashes.advance(duration);
+    shortDashes.listeners.keyup(shortDashEvent);
+  }
+  for (const duration of [80, 120, 80]) {
+    await shortDashPress(duration);
+    await shortDashes.advance(80);
+  }
+  for (let i = 0; i < 10; i++) {
+    shortDashes.run("targetCharacter = 'T'");
+    await shortDashPress(120);
+    await shortDashes.advance(241);
+    assert.equal(shortDashes.element('last-result').textContent, 'T: Correct —');
+  }
+  assert.equal(shortDashes.run('autoUnit'), 80,
+    'correct short dashes do not make Auto drift away from the calibrated dot speed');
+  shortDashes.run("targetCharacter = 'E'");
+  await shortDashPress(80);
+  await shortDashes.advance(240);
+  assert.equal(shortDashes.element('last-result').textContent, 'E: Correct ·');
+
+  const recalibrating = createEnvironment({ timingMode: 'auto' });
+  recalibrating.element('sound').checked = false;
+  const recalibrationEvent = event(' ', 'Space', recalibrating.element('page'));
+  async function recalibrationPress(duration) {
+    recalibrating.listeners.keydown(recalibrationEvent);
+    await recalibrating.advance(duration);
+    recalibrating.listeners.keyup(recalibrationEvent);
+  }
+  for (const duration of [80, 240, 80]) {
+    await recalibrationPress(duration);
+    await recalibrating.advance(80);
+  }
+  recalibrating.run("targetCharacter = 'T'");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await recalibrationPress(120);
+    await recalibrating.advance(401);
+    assert.equal(recalibrating.element('last-result').textContent, 'T: Sent ·; expected —',
+      'ambiguous attempts remain errors');
+    assert.equal(recalibrating.run('targetCharacter'), attempt < 2 ? 'T' : 'R');
+  }
+  assert.match(recalibrating.element('key-status').textContent, /recalibrate.*Send R/);
+  assert.equal(recalibrating.element('auto-speed').hidden, true);
+  for (const duration of [40, 120, 40]) {
+    await recalibrationPress(duration);
+    if (recalibrating.run('autoUnit') === null) {
+      assert.match(recalibrating.element('key-status').textContent, /recalibrate.*Send R/,
+        'the recalibration instruction remains visible while sending R');
+    }
+    await recalibrating.advance(40);
+  }
+  assert.equal(recalibrating.run('targetCharacter'), 'T',
+    'the original target is restored after recalibration');
+  assert.equal(recalibrating.element('auto-speed').textContent, '≈ 30 WPM');
+  await recalibrationPress(120);
+  await recalibrating.advance(120);
+  assert.equal(recalibrating.element('last-result').textContent, 'T: Correct —');
+  recalibrating.run("targetCharacter = 'E'");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await recalibrationPress(120);
+    await recalibrating.advance(201);
+  }
+  await recalibrationPress(40);
+  await recalibrating.advance(120);
+  assert.equal(recalibrating.element('last-result').textContent, 'E: Correct ·');
+  recalibrating.run("targetCharacter = 'E'");
+  await recalibrationPress(120);
+  await recalibrating.advance(201);
+  assert.equal(recalibrating.run('targetCharacter'), 'E',
+    'a successful attempt resets the consecutive-error count');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await recalibrationPress(120);
+    await recalibrating.advance(201);
+  }
+  assert.equal(recalibrating.run('targetCharacter'), 'R');
+  recalibrating.element('practice-group').value = 'numbers';
+  recalibrating.element('practice-group').handlers.change();
+  for (const duration of [40, 120, 40]) {
+    await recalibrationPress(duration);
+    await recalibrating.advance(40);
+  }
+  assert.ok('0123456789'.includes(recalibrating.run('targetCharacter')),
+    'changing the practice group cancels the saved retry target');
+
+  const spacing = createEnvironment({ timingMode: 'auto' });
+  spacing.element('sound').checked = false;
+  const spacingEvent = event(' ', 'Space', spacing.element('page'));
+  async function spacingPress(duration) {
+    spacing.listeners.keydown(spacingEvent);
+    await spacing.advance(duration);
+    spacing.listeners.keyup(spacingEvent);
+  }
+  for (const [index, duration] of [80, 240, 80].entries()) {
+    if (index) await spacing.advance(3000);
+    await spacingPress(duration);
+  }
+  spacing.run("targetCharacter = 'A'");
+  await spacingPress(80);
+  await spacing.advance(639);
+  assert.equal(spacing.element('last-result').textContent, '');
+  await spacing.advance(1);
+  assert.equal(spacing.element('last-result').textContent, 'A: Sent ·; expected ·—',
+    'long pauses during calibration do not cause an unbounded character wait');
+  spacing.run("targetCharacter = 'R'");
+  spacing.element('last-result').textContent = '';
+  await spacingPress(240);
+  await spacing.advance(320);
+  assert.equal(spacing.element('last-result').textContent, '',
+    'a wrong first symbol still allows the learned inter-symbol pause');
+  await spacingPress(240);
+  await spacing.advance(320);
+  await spacingPress(80);
+  await spacing.advance(640);
+  assert.equal(spacing.element('last-result').textContent, 'R: Sent ——·; expected ·—·',
+    'the entire incorrect character is reported together');
+
   const adaptive = createEnvironment({ timingMode: 'auto' });
   adaptive.element('sound').checked = false;
   const adaptiveEvent = event(' ', 'Space', adaptive.element('page'));
@@ -686,7 +909,7 @@ async function main() {
     'a normal dash after an unusually short calibration dash adjusts the decision threshold');
   const previousUnit = adaptive.run('autoUnit');
   adaptive.run("targetCharacter = 'E'");
-  await sendAdaptive([90], 30, 3 * previousUnit + 1);
+  await sendAdaptive([90], 30, 5 * previousUnit + 1);
   assert.equal(adaptive.element('last-result').textContent, 'E: Sent —; expected ·');
   assert.equal(adaptive.run('autoUnit'), previousUnit,
     'an ambiguous incorrect single signal does not train the timing');
@@ -720,7 +943,7 @@ async function main() {
     if (index) await recovery.advance(40);
     await recoveryPress(duration);
   }
-  await recovery.advance(121);
+  await recovery.advance(201);
   assert.equal(recovery.element('last-result').textContent, 'R: Sent ·——; expected ·—·');
   assert.equal(recovery.run('autoUnit'), 40,
     'a mixed pattern inconsistent with the target does not train the timing');
@@ -728,7 +951,7 @@ async function main() {
     if (index) await recovery.advance(80);
     await recoveryPress(duration);
   }
-  await recovery.advance(3 * 40 + 1);
+  await recovery.advance(5 * 40 + 1);
   assert.equal(recovery.element('last-result').textContent, 'R: Sent ———; expected ·—·',
     'a misclassified pattern remains an error');
   assert.ok(recovery.run('autoUnit') > 40 && recovery.run('autoUnit') <= 44,
@@ -738,7 +961,7 @@ async function main() {
       if (index) await recovery.advance(80);
       await recoveryPress(duration);
     }
-    await recovery.advance(3 * recovery.run('autoUnit') + 1);
+    await recovery.advance(8 * recovery.run('autoUnit') + 1);
   }
   assert.equal(recovery.element('last-result').textContent, 'R: Correct ·—·',
     'Auto recovers from a substantially different starting speed');
@@ -761,12 +984,34 @@ async function main() {
       if (index) await faster.advance(40);
       await fasterPress(duration);
     }
-    await faster.advance(3 * faster.run('autoUnit') + 1);
+    await faster.advance(8 * faster.run('autoUnit') + 1);
   }
   assert.equal(faster.element('last-result').textContent, 'R: Correct ·—·',
     'Auto also recovers when the operator speeds up substantially');
 
   const storage = new Map();
+  const visibility = createEnvironment({ storage });
+  assert.equal(visibility.element('message-code').open, true, 'message code starts expanded');
+  visibility.element('message-code').handlers.toggle();
+  assert.equal(storage.has('morse-playground-message-code'), false,
+    'the initial details event does not save an unchanged setting');
+  visibility.element('message-code').open = false;
+  visibility.element('message-code').handlers.toggle();
+  assert.equal(storage.get('morse-playground-message-code'), 'false');
+  const hiddenCode = createEnvironment({ storage });
+  assert.equal(hiddenCode.element('message-code').open, false, 'collapsed state is restored');
+  hiddenCode.element('message-code').handlers.toggle();
+  assert.equal(storage.get('morse-playground-message-code'), 'false',
+    'the initial toggle after restoring does not overwrite the saved state');
+  hiddenCode.element('message-code').open = true;
+  hiddenCode.element('message-code').handlers.toggle();
+  assert.equal(createEnvironment({ storage }).element('message-code').open, true,
+    'reopening the message code is also saved');
+  const invalidVisibility = createEnvironment({ storage: new Map([['morse-playground-message-code', 'invalid']]) });
+  invalidVisibility.element('message-code').handlers.toggle();
+  assert.equal(invalidVisibility.element('message-code').open, true);
+  assert.match(invalidVisibility.element('settings-storage-status').textContent, /invalid/,
+    'an initial toggle does not hide an invalid visibility setting');
   const preference = createEnvironment({ storage });
   preference.element('timing-mode').value = 'auto';
   preference.element('timing-mode').handlers.change();

@@ -26,7 +26,7 @@ static const char TOOLS_PAGE[] PROGMEM = R"AREDN_TOOLS(
     .experimental-note a { color: inherit; }
     main { padding: 28px 20px; }
     .tool-panel { margin-bottom: 22px; padding: 22px; border: 1px solid #d7ded7; border-radius: 14px; background: #fff; box-shadow: 0 8px 24px rgb(23 39 34 / 7%); }
-    h2 { margin: 0; color: #173b33; font-size: 1.35rem; }
+    h2 { margin: 0; padding-left: 12px; border-left: 4px solid #c55b36; color: #173b33; font-size: 1.5rem; line-height: 1.2; }
     .intro { margin: 8px 0 18px; color: #5c6e66; line-height: 1.5; }
     .field-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 14px; }
     label { display: block; margin-bottom: 6px; font-weight: 700; }
@@ -54,7 +54,7 @@ static const char TOOLS_PAGE[] PROGMEM = R"AREDN_TOOLS(
 <body>
   <header>
     <div class="header-inner">
-      <p class="header-label"><a class="header-label-link" href="/" title="Open the AREDN services portal">AREDN · Radio Tools</a></p>
+      <p class="header-label"><a class="header-label-link" href="/" title="Open the AREDN services portal">AREDN · Local services</a></p>
       <h1>Radio Tools</h1>
       <p>Small calculators for planning and operating radio links.</p>
       <p class="experimental-note">EXPERIMENTAL ESP32 WEB SERVICE · <a href="https://github.com/jurgen178/aredn-services" target="_blank" rel="noopener noreferrer">Project on GitHub</a></p>

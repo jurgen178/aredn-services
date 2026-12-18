@@ -35,14 +35,6 @@ static const char SERVICE_PAGE[] PROGMEM = R"AREDNSERVICE(
       width: min(900px, 100%);
       margin: 0 auto;
     }
-    .header-label {
-      margin: 0 0 8px;
-      color: #c8d9ce;
-      font-size: 0.76rem;
-      font-weight: 700;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-    }
     h1 { margin: 0; font-size: clamp(2rem, 7vw, 3rem); }
     header p:last-child {
       max-width: 55ch;
@@ -103,7 +95,6 @@ static const char SERVICE_PAGE[] PROGMEM = R"AREDNSERVICE(
 <body>
   <header>
     <div class="header-inner">
-      <p class="header-label">AREDN · Local services</p>
       <h1>AREDN Services</h1>
       <p>Choose a service available on this AREDN node.</p>
       <p class="experimental-note">EXPERIMENTAL ESP32 WEB SERVICE · <a href="https://github.com/jurgen178/aredn-services" target="_blank" rel="noopener noreferrer">Project on GitHub</a></p>
