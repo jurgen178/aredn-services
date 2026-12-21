@@ -52,6 +52,7 @@
     .controls, .buttons, .options { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
     .controls { margin: 16px 0; }
     .controls label, .options label { display: inline-flex; gap: 8px; align-items: center; }
+    .options select { width: auto; }
     input[type="range"] { width: min(220px, 50vw); accent-color: #173b33; }
     input[type="checkbox"] { width: 20px; height: 20px; accent-color: #173b33; }
     button { min-height: 44px; padding: 9px 16px; border: 0; border-radius: 6px; background: #173b33; color: white; font: inherit; font-weight: 700; cursor: pointer; }
@@ -67,6 +68,7 @@
     .lamp.on { border-color: #e2a34c; background: #ffe19a; box-shadow: 0 0 18px #e2a34c; }
     .status { min-height: 1.5em; margin: 10px 0 0; color: #435d51; }
     .status.error { color: #a2382d; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
     .practice-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 18px; }
     .exercise { padding: 18px; border: 1px solid #d7ded7; border-radius: 10px; }
     .exercise input[type="text"] { margin: 8px 0 12px; }
@@ -141,9 +143,26 @@
         <summary>Morse code</summary>
         <div id="encoded" class="morse" aria-label="Morse code"></div>
       </details>
+      <div class="options">
+        <label><input id="longer-pauses" type="checkbox"> Longer pauses between letters and words</label>
+        <label for="pause-factor">Pause length
+          <select id="pause-factor" disabled>
+            <option value="2">2×</option>
+            <option value="3" selected>3×</option>
+            <option value="4">4×</option>
+            <option value="5">5×</option>
+            <option value="6">6×</option>
+            <option value="7">7×</option>
+            <option value="8">8×</option>
+            <option value="9">9×</option>
+            <option value="10">10×</option>
+          </select>
+        </label>
+      </div>
+      <p class="hint">Keeps dots and dashes at the selected speed. Changes apply when you send a message.</p>
       <div class="buttons">
         <button id="play" type="button">Send message</button>
-        <button id="stop" type="button" class="secondary" disabled>Stop</button>
+        <button id="pause" type="button" class="secondary" disabled>Pause</button>
       </div>
       <div class="light-control">
         <div id="send-lamp" class="lamp" aria-hidden="true"></div>
@@ -181,6 +200,10 @@
             <code id="listen-pattern" class="morse-symbols morse-pattern" hidden></code>
           </div>
           <p id="guess-status" class="status" role="status" aria-live="polite">Click "New character" to begin.</p>
+          <p id="listen-countdown" class="hint" role="status" aria-live="polite" hidden>
+            <span id="listen-countdown-text" aria-hidden="true"></span>
+            <span class="sr-only">Next character starts automatically in four seconds.</span>
+          </p>
         </section>
         <section class="exercise" aria-labelledby="key-title">
           <h3 id="key-title">Send a character</h3>
@@ -298,16 +321,16 @@
       return span;
     }
 
-    function makeTimeline(text, wpm) {
+    function makeTimeline(text, wpm, spacing = 1) {
       const words = text.toUpperCase().trim().split(/\s+/).filter(Boolean);
       const unit = 1.2 / wpm;
       const events = [];
       let time = 0;
       let characterIndex = 0;
       words.forEach((word, wordIndex) => {
-        if (wordIndex) time += 7 * unit;
+        if (wordIndex) time += 7 * unit * spacing;
         [...word].forEach((char, charIndex) => {
-          if (charIndex) time += 3 * unit;
+          if (charIndex) time += 3 * unit * spacing;
           [...MORSE[char]].forEach((symbol, symbolIndex) => {
             if (symbolIndex) time += unit;
             const duration = (symbol === '.' ? 1 : 3) * unit;
@@ -333,6 +356,8 @@
     const savedSettings = {
       wpm: { valid: value => /^(?:[5-9]|[12][0-9]|30)$/.test(value) },
       sound: { checkbox: true },
+      'longer-pauses': { checkbox: true },
+      'pause-factor': { values: ['2', '3', '4', '5', '6', '7', '8', '9', '10'] },
       'message-code': { booleanProperty: 'open' },
       'send-light': { checkbox: true },
       'listen-light': { checkbox: true },
@@ -480,7 +505,7 @@
       playbackVersion++;
       if (playback) {
         const active = playback;
-        const wasPlaying = $(active.feedbackId).textContent === 'Playing.';
+        const wasPlaying = ['Playing.', 'Paused.'].includes($(active.feedbackId).textContent);
         playback = null;
         active.timers.forEach(clearTimeout);
         if (active.oscillator) {
@@ -490,6 +515,10 @@
         }
         if (active.lampId) $(active.lampId).classList.remove('on');
         if (active.stopId) $(active.stopId).disabled = true;
+        if (active.pauseId) {
+          $(active.pauseId).textContent = 'Pause';
+          $(active.pauseId).disabled = true;
+        }
         if (active.reference) {
           active.reference.item.classList.remove('reference-playing');
           active.reference.symbols.forEach(symbol => symbol.classList.remove('current-symbol'));
@@ -503,6 +532,117 @@
           setStatus(active.feedbackId, message);
         }
         if (finished && active.onFinish) active.onFinish(active.endTime);
+      }
+    }
+
+    function schedulePlayback(active, offset = 0) {
+      const lead = active.sound ? (active.feedbackId === 'key-status' ? 0.005 : 0.08) : 0;
+      active.position = offset;
+      active.startedAt = performance.now() + lead * 1000 - offset * 1000;
+      active.signaling = false;
+      active.endTime = active.startedAt + active.timeline.duration * 1000;
+      if (active.sound) {
+        let oscillator, gain;
+        try {
+          oscillator = audioContext.createOscillator();
+          gain = audioContext.createGain();
+        } catch (error) {
+          if (oscillator) oscillator.disconnect();
+          throw error;
+        }
+        active.oscillator = oscillator;
+        active.gain = gain;
+        try {
+          const start = audioContext.currentTime + lead;
+          oscillator.frequency.value = 600;
+          gain.gain.setValueAtTime(0, audioContext.currentTime);
+          active.timeline.events.forEach(event => {
+            if (event.start + event.duration <= offset) return;
+            const on = start + Math.max(0, event.start - offset);
+            const off = start + event.start + event.duration - offset;
+            const ramp = Math.min(0.005, (off - on) / 2);
+            gain.gain.setValueAtTime(0, on);
+            gain.gain.linearRampToValueAtTime(0.18, on + ramp);
+            gain.gain.setValueAtTime(0.18, off - ramp);
+            gain.gain.linearRampToValueAtTime(0, off);
+          });
+          oscillator.connect(gain);
+          gain.connect(audioContext.destination);
+          oscillator.start();
+        } catch (error) {
+          oscillator.disconnect();
+          gain.disconnect();
+          active.oscillator = null;
+          active.gain = null;
+          throw error;
+        }
+      }
+      const markEvent = event => {
+        active.signaling = true;
+        updateLight(active);
+        if (active.preview) markPlaying(active.preview, event);
+        if (active.reference) active.reference.symbols[event.symbolIndex].classList.add('current-symbol');
+      };
+      active.timeline.events.forEach(event => {
+        if (event.start + event.duration <= offset) return;
+        const startDelay = Math.max(0, active.startedAt + event.start * 1000 - performance.now());
+        if (event.start < offset) markEvent(event);
+        else active.timers.push(setTimeout(() => markEvent(event), startDelay));
+        active.timers.push(setTimeout(() => {
+          active.signaling = false;
+          updateLight(active);
+          if (active.reference) active.reference.symbols[event.symbolIndex].classList.remove('current-symbol');
+        }, Math.max(0, active.startedAt + (event.start + event.duration) * 1000 - performance.now())));
+      });
+      const completionMessage = active.feedbackId === 'guess-status'
+        ? 'Your turn: enter the character you heard.'
+        : 'Finished.';
+      active.timers.push(setTimeout(() => stopPlayback(completionMessage, true),
+        Math.max(0, active.endTime - performance.now())));
+    }
+
+    function pausePlayback() {
+      if (!playback || playback.feedbackId !== 'play-status' || playback.paused) return;
+      const active = playback;
+      active.position = Math.min(active.timeline.duration,
+        Math.max(0, (performance.now() - active.startedAt) / 1000));
+      active.timers.forEach(clearTimeout);
+      active.timers = [];
+      if (active.oscillator) {
+        active.oscillator.stop();
+        active.oscillator.disconnect();
+        active.gain.disconnect();
+        active.oscillator = null;
+        active.gain = null;
+      }
+      active.signaling = false;
+      if (active.lampId) $(active.lampId).classList.remove('on');
+      active.paused = true;
+      $('pause').textContent = 'Continue';
+      setStatus(active.feedbackId, 'Paused.');
+    }
+
+    async function resumePlayback() {
+      if (!playback || playback.feedbackId !== 'play-status' || !playback.paused) return;
+      const active = playback;
+      if (active.sound) {
+        try {
+          if (audioContext.state !== 'running') await audioContext.resume();
+          if (audioContext.state !== 'running') throw new Error('Audio could not be started');
+        } catch (error) {
+          setStatus(active.feedbackId, `Sound unavailable: ${error.message}. Try screen light instead.`, true);
+          return;
+        }
+      }
+      if (playback !== active) return;
+      active.paused = false;
+      $('pause').textContent = 'Pause';
+      setStatus(active.feedbackId, 'Playing.');
+      try {
+        schedulePlayback(active, active.position);
+      } catch (error) {
+        stopPlayback();
+        setStatus(active.feedbackId, `Sound unavailable: ${error.message}. Try screen light instead.`, true);
       }
     }
 
@@ -535,68 +675,40 @@
         }
       }
       if (version !== playbackVersion || (feedbackId === 'play-status' && $('message').value !== text)) return false;
-      const timeline = makeTimeline(text, Number($('wpm').value));
+      const timeline = makeTimeline(text, Number($('wpm').value),
+        feedbackId === 'play-status' && $('longer-pauses').checked ? Number($('pause-factor').value) : 1);
       const active = {
         timers: [], oscillator: null, gain: null, feedbackId, lightId, onFinish, signaling: false, reference,
+        timeline, sound,
         lampId: reference ? null : feedbackId === 'guess-status' ? 'listen-lamp' : feedbackId === 'key-status' ? 'key-lamp' : 'send-lamp',
-        stopId: reference ? null : feedbackId === 'guess-status' ? 'listen-stop' : feedbackId === 'key-status' ? null : 'stop'
+        stopId: reference ? null : feedbackId === 'guess-status' ? 'listen-stop' : null,
+        pauseId: feedbackId === 'play-status' ? 'pause' : null
       };
       playback = active;
       if (feedbackId === 'play-status') active.preview = renderPlaying(text);
       if (reference) reference.item.classList.add('reference-playing');
       if (active.stopId) $(active.stopId).disabled = false;
+      if (active.pauseId) $(active.pauseId).disabled = false;
       if (feedbackId !== 'key-status') setStatus(feedbackId, soundError || 'Playing.', !!soundError);
-      const lead = sound ? (feedbackId === 'key-status' ? 0.005 : 0.08) : 0;
-      active.endTime = performance.now() + (lead + timeline.duration) * 1000;
-      if (sound) {
-        let oscillator = null, gain = null;
-        try {
-          oscillator = audioContext.createOscillator();
-          gain = audioContext.createGain();
-          const start = audioContext.currentTime + lead;
-          oscillator.frequency.value = 600;
-          gain.gain.setValueAtTime(0, audioContext.currentTime);
-          timeline.events.forEach(event => {
-            const on = start + event.start;
-            const off = on + event.duration;
-            gain.gain.setValueAtTime(0, on);
-            gain.gain.linearRampToValueAtTime(0.18, on + 0.005);
-            gain.gain.setValueAtTime(0.18, off - 0.005);
-            gain.gain.linearRampToValueAtTime(0, off);
-          });
-          oscillator.connect(gain);
-          gain.connect(audioContext.destination);
-          oscillator.start();
-          active.oscillator = oscillator;
-          active.gain = gain;
-        } catch (error) {
-          if (oscillator) oscillator.disconnect();
-          if (gain) gain.disconnect();
-          if (!reference) {
+      try {
+        schedulePlayback(active);
+      } catch (error) {
+        if (reference) {
+          active.sound = false;
+          setStatus(feedbackId, `Sound unavailable: ${error.message}. Showing the pattern instead.`, true);
+          try {
+            schedulePlayback(active);
+            return true;
+          } catch (fallbackError) {
             stopPlayback();
-            setStatus(feedbackId, `Sound unavailable: ${error.message}. Try screen light instead.`, true);
+            setStatus(feedbackId, `Playback unavailable: ${fallbackError.message}`, true);
             return false;
           }
-          setStatus(feedbackId, `Sound unavailable: ${error.message}. Showing the pattern instead.`, true);
         }
+        stopPlayback();
+        setStatus(feedbackId, `Sound unavailable: ${error.message}. Try screen light instead.`, true);
+        return false;
       }
-      timeline.events.forEach(event => {
-        active.timers.push(setTimeout(() => {
-          active.signaling = true;
-          updateLight(active);
-          if (active.preview) markPlaying(active.preview, event);
-          if (reference) reference.symbols[event.symbolIndex].classList.add('current-symbol');
-        }, (lead + event.start) * 1000));
-        active.timers.push(setTimeout(() => {
-          active.signaling = false;
-          updateLight(active);
-          if (reference) reference.symbols[event.symbolIndex].classList.remove('current-symbol');
-        }, (lead + event.start + event.duration) * 1000));
-      });
-      const completionMessage = feedbackId === 'guess-status'
-        ? 'Your turn: enter the character you heard.'
-        : 'Finished.';
-      active.timers.push(setTimeout(() => stopPlayback(completionMessage, true), (lead + timeline.duration) * 1000));
       return true;
     }
 
@@ -975,22 +1087,31 @@
       saveSetting('wpm');
     });
     $('sound').addEventListener('change', () => saveSetting('sound'));
+    $('longer-pauses').addEventListener('change', () => {
+      $('pause-factor').disabled = !$('longer-pauses').checked;
+      saveSetting('longer-pauses');
+    });
+    $('pause-factor').addEventListener('change', () => saveSetting('pause-factor'));
     $('play').addEventListener('click', () => playText($('message').value));
-    $('stop').addEventListener('click', () => stopPlayback('Stopped.'));
-    $('listen-stop').addEventListener('click', () => {
+    $('pause').addEventListener('click', () => {
+      if (playback && playback.paused) resumePlayback();
+      else pausePlayback();
+    });
+    function cancelListeningAdvance() {
       if (listeningAdvanceTimer !== null) {
         clearTimeout(listeningAdvanceTimer);
         listeningAdvanceTimer = null;
       }
+      $('listen-countdown').hidden = true;
+    }
+    $('listen-stop').addEventListener('click', () => {
+      cancelListeningAdvance();
       listeningLocked = false;
       setListeningKeyboardEnabled(!!listeningCharacter);
       stopPlayback('Stopped.');
     });
     function startListeningCharacter() {
-      if (listeningAdvanceTimer !== null) {
-        clearTimeout(listeningAdvanceTimer);
-        listeningAdvanceTimer = null;
-      }
+      cancelListeningAdvance();
       listeningLocked = false;
       listeningCharacter = randomCharacter(listeningCharacter, practiceGroups[$('listen-group').value]);
       listeningFailures = 0;
@@ -1010,6 +1131,21 @@
       saveSetting('listen-group');
       startListeningCharacter();
     });
+    function startListeningCountdown() {
+      const deadline = performance.now() + 4000;
+      $('listen-countdown').hidden = false;
+      function updateCountdown() {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) {
+          startListeningCharacter();
+          return;
+        }
+        const seconds = Math.ceil(remaining / 1000);
+        $('listen-countdown-text').textContent = `Next character in ${seconds}…`;
+        listeningAdvanceTimer = setTimeout(updateCountdown, remaining - (seconds - 1) * 1000);
+      }
+      updateCountdown();
+    }
     function checkListeningGuess(value) {
       if (!listeningCharacter || listeningLocked) return;
       const guess = value.toUpperCase();
@@ -1025,7 +1161,7 @@
           listeningLocked = true;
           setListeningKeyboardEnabled(false);
           setMorseStatus('guess-status', [`The answer is ${listeningCharacter}: `, { code: MORSE[listeningCharacter] }]);
-          listeningAdvanceTimer = setTimeout(startListeningCharacter, 1800);
+          startListeningCountdown();
         } else {
           setStatus('guess-status', `Not quite. Try again (${listeningFailures} of 3).`, true);
         }
@@ -1186,6 +1322,7 @@
       $('reference').append(item);
     });
     loadSettings();
+    $('pause-factor').disabled = !$('longer-pauses').checked;
     let messageCodeOpen = $('message-code').open;
     $('message-code').addEventListener('toggle', () => {
       if ($('message-code').open === messageCodeOpen) return;

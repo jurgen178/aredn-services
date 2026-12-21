@@ -68,11 +68,15 @@ function createEnvironment({ suspendedAudio = false, timingMode = 'fixed', stora
   }
   element('message').value = 'CQ CQ DE AREDN';
   element('wpm').value = '15';
+  element('pause-factor').value = '3';
   element('key-mode').value = 'straight';
   element('timing-mode').value = timingMode;
   element('practice-group').value = 'letters';
+  element('pause').textContent = 'Pause';
+  element('pause').disabled = true;
   element('message-code').open = true;
   element('listen-pattern').hidden = true;
+  element('listen-countdown').hidden = true;
   element('sound').checked = true;
   for (const id of ['send-light', 'listen-light', 'key-light']) element(id).checked = true;
   class AudioContext {
@@ -220,7 +224,13 @@ async function main() {
   assert.equal(audibleA.classList.contains('reference-playing'), false,
     'starting another playback clears the reference highlight');
   assert.equal(audibleReference.audio().oscillator.frequency.value, 600);
-  audibleReference.element('stop').handlers.click();
+  audibleReference.element('pause').handlers.click();
+  assert.equal(audibleReference.element('play-status').textContent, 'Paused.');
+  assert.equal(audibleReference.element('pause').textContent, 'Continue');
+  const audibleT = audibleReference.element('reference').children.find(item => item.children[0].textContent === 'T');
+  await audibleT.handlers.click();
+  assert.equal(audibleReference.element('pause').disabled, true,
+    'starting another playback clears a paused message');
 
   const unavailableReference = createEnvironment();
   unavailableReference.run('window.AudioContext = undefined; window.webkitAudioContext = undefined');
@@ -247,6 +257,91 @@ async function main() {
   await failedTone.advance(240);
   assert.equal(failedToneT.classList.contains('reference-playing'), false,
     'visual playback also completes if oscillator creation fails');
+
+  const spacingStorage = new Map();
+  const messageSpacing = createEnvironment({ storage: spacingStorage });
+  messageSpacing.element('sound').checked = false;
+  messageSpacing.element('wpm').value = '20';
+  messageSpacing.element('message').value = 'AT E';
+  assert.equal(messageSpacing.element('longer-pauses').checked, false);
+  assert.equal(messageSpacing.element('pause-factor').value, '3');
+  assert.equal(messageSpacing.element('pause-factor').disabled, true);
+  messageSpacing.element('longer-pauses').checked = true;
+  messageSpacing.element('longer-pauses').handlers.change();
+  assert.equal(messageSpacing.element('pause-factor').disabled, false);
+  assert.equal(createEnvironment({ storage: spacingStorage }).element('longer-pauses').checked, true,
+    'the longer-pause setting is restored');
+  await messageSpacing.element('play').handlers.click();
+  assert.equal(messageSpacing.run("playback.timeline.events.map(event => event.start.toFixed(2)).join(',')"),
+    '0.00,0.12,0.84,2.28', 'letter and word gaps are tripled');
+  assert.equal(messageSpacing.run("playback.timeline.events.map(event => event.duration.toFixed(2)).join(',')"),
+    '0.06,0.18,0.18,0.06', 'dots and dashes retain their selected speed');
+  await messageSpacing.advance(300);
+  messageSpacing.element('pause').handlers.click();
+  await messageSpacing.advance(1000);
+  assert.equal(messageSpacing.element('send-lamp').classList.contains('on'), false);
+  messageSpacing.element('longer-pauses').checked = false;
+  messageSpacing.element('longer-pauses').handlers.change();
+  assert.equal(messageSpacing.element('pause-factor').disabled, true);
+  messageSpacing.element('pause').handlers.click();
+  await messageSpacing.advance(539);
+  assert.equal(messageSpacing.run('playback.preview.currentCharacter'), 0);
+  await messageSpacing.advance(1);
+  assert.equal(messageSpacing.run('playback.preview.currentCharacter'), 1,
+    'resuming preserves the remaining longer pause');
+  await messageSpacing.element('play').handlers.click();
+  assert.equal(messageSpacing.run("playback.timeline.events.map(event => event.start.toFixed(2)).join(',')"),
+    '0.00,0.12,0.48,1.08', 'switching off restores standard spacing on the next send');
+  assert.equal(createEnvironment({ storage: spacingStorage }).element('longer-pauses').checked, false);
+  messageSpacing.element('longer-pauses').checked = true;
+  messageSpacing.element('longer-pauses').handlers.change();
+  for (const [factor, expected] of [['2', '0.00,0.12,0.66,1.68'], ['10', '0.00,0.12,2.10,6.48']]) {
+    messageSpacing.element('pause-factor').value = factor;
+    messageSpacing.element('pause-factor').handlers.change();
+    await messageSpacing.element('play').handlers.click();
+    assert.equal(messageSpacing.run("playback.timeline.events.map(event => event.start.toFixed(2)).join(',')"),
+      expected, `${factor}× lengthens both letter and word gaps`);
+  }
+  const savedSpacing = createEnvironment({ storage: spacingStorage });
+  assert.equal(savedSpacing.element('pause-factor').value, '10');
+  assert.equal(savedSpacing.element('pause-factor').disabled, false);
+  const invalidSpacing = createEnvironment({ storage: new Map([['morse-playground-pause-factor', '11']]) });
+  assert.equal(invalidSpacing.element('pause-factor').value, '3');
+  assert.match(invalidSpacing.element('settings-storage-status').textContent, /invalid/);
+  const audibleSpacing = createEnvironment();
+  audibleSpacing.element('wpm').value = '20';
+  audibleSpacing.element('message').value = 'AT E';
+  audibleSpacing.element('longer-pauses').checked = true;
+  await audibleSpacing.element('play').handlers.click();
+  assert.equal(audibleSpacing.audio().events.filter(event => event[0] === 'set' && event[1] === 0)
+    .map(event => event[2].toFixed(2)).join(','),
+  '10.00,10.08,10.20,10.92,12.36', 'sound uses the same extended timeline');
+
+  const listeningDelay = createEnvironment();
+  listeningDelay.element('sound').checked = false;
+  listeningDelay.run("listeningCharacter = 'E'; checkListeningGuess('T'); checkListeningGuess('T'); checkListeningGuess('T')");
+  assert.equal(listeningDelay.element('guess-status').textContent, 'The answer is E: ·');
+  assert.equal(listeningDelay.element('listen-countdown').hidden, false);
+  assert.equal(listeningDelay.element('listen-countdown-text').textContent, 'Next character in 4…');
+  for (const seconds of [3, 2, 1]) {
+    await listeningDelay.advance(1000);
+    assert.equal(listeningDelay.element('listen-countdown-text').textContent, `Next character in ${seconds}…`);
+  }
+  await listeningDelay.advance(999);
+  assert.equal(listeningDelay.element('guess-status').textContent, 'The answer is E: ·',
+    'the answer remains visible for four seconds');
+  await listeningDelay.advance(1);
+  assert.notEqual(listeningDelay.run('listeningCharacter'), 'E',
+    'the next character starts automatically');
+  assert.equal(listeningDelay.element('listen-countdown').hidden, true);
+  listeningDelay.run("listeningCharacter = 'E'; listeningFailures = 0; checkListeningGuess('T'); checkListeningGuess('T'); checkListeningGuess('T')");
+  await listeningDelay.advance(1000);
+  listeningDelay.element('listen-new').handlers.click();
+  const skippedCharacter = listeningDelay.run('listeningCharacter');
+  assert.equal(listeningDelay.element('listen-countdown').hidden, true);
+  await listeningDelay.advance(4000);
+  assert.equal(listeningDelay.run('listeningCharacter'), skippedCharacter,
+    'manually starting a new character cancels the countdown');
 
   element('message').value = 'F. -';
   element('message').handlers.input();
@@ -297,9 +392,10 @@ async function main() {
   element('message').handlers.input();
   await element('play').handlers.click();
   assert.equal(env.audio().oscillator.frequency.value, 600);
-  assert.equal(element('stop').disabled, false);
+  assert.equal(element('pause').disabled, false);
+  assert.equal(element('pause').textContent, 'Pause');
   assert.equal(env.audio().events.length, 13);
-  await env.advance(80);
+  await env.advance(120);
   assert.equal(element('send-lamp').classList.contains('on'), true);
   assert.equal(element('listen-lamp').classList.contains('on'), false);
   assert.equal(run('playback.preview.currentCharacter'), 0);
@@ -308,6 +404,28 @@ async function main() {
   assert.equal(element('message-highlight').children.map(child => typeof child === 'string' ? child : child.textContent).join(''), 'eT   E');
   assert.equal(run('playback.preview.currentSymbol.textContent'), '·');
   assert.equal(run('playback.preview.codes[0].className'), 'morse-symbols');
+  const firstOscillator = env.audio().oscillator;
+  element('pause').handlers.click();
+  assert.equal(element('play-status').textContent, 'Paused.');
+  assert.equal(element('pause').textContent, 'Continue');
+  assert.equal(element('send-lamp').classList.contains('on'), false);
+  assert.equal(firstOscillator.stopped, true, 'pausing stops the current tone');
+  assert.equal(env.timers.size, 0, 'pausing clears the scheduled playback callbacks');
+  element('pause').handlers.click();
+  assert.equal(element('play-status').textContent, 'Playing.');
+  assert.equal(element('pause').textContent, 'Pause');
+  assert.equal(element('send-lamp').classList.contains('on'), true,
+    'continuing in the middle of a signal restores the light');
+  await env.advance(99);
+  assert.equal(element('send-lamp').classList.contains('on'), true);
+  await env.advance(1);
+  assert.equal(element('send-lamp').classList.contains('on'), false);
+  await env.advance(179);
+  assert.equal(element('send-lamp').classList.contains('on'), false);
+  await env.advance(1);
+  assert.equal(run('playback.preview.currentCharacter'), 1,
+    'continuing reaches the next character at its original timeline position');
+  assert.equal(run('playback.preview.currentSymbol.textContent'), '—');
   element('send-light').checked = false;
   element('send-light').handlers.change();
   assert.equal(element('send-lamp').classList.contains('on'), false);
@@ -325,7 +443,7 @@ async function main() {
   assert.equal(element('message-highlight').hidden, true);
   assert.equal(element('message-input').classList.contains('playing'), false);
   assert.equal(env.audio().oscillator.stopped, true);
-  assert.equal(element('stop').disabled, true);
+  assert.equal(element('pause').disabled, true);
 
   element('sound').checked = false;
   assert.equal(element('show-pattern').checked, false);
