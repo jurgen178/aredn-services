@@ -48,6 +48,13 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
     textarea:focus-visible, input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible { outline: 3px solid #c55b36; outline-offset: 2px; }
     .morse { min-height: 52px; margin: 8px 0 16px; padding: 12px; border-radius: 7px; background: #f3f7f3; overflow-wrap: anywhere; white-space: pre-wrap; }
     .message-code { margin: 8px 0 16px; }
+    .encoded-wrap { position: relative; margin: 8px 0 16px; }
+    .encoded-output { min-height: 60px; margin: 0; padding-right: 64px; }
+    .copy-code { position: absolute; top: 8px; right: 8px; display: inline-flex; align-items: center; justify-content: center; width: 44px; padding: 9px; }
+    .copy-code svg { width: 18px; height: 18px; }
+    .copy-dialog { max-width: min(420px, calc(100% - 32px)); padding: 22px; border: 1px solid #d7ded7; border-radius: 14px; color: #172722; background: #fff; box-shadow: 0 8px 24px rgb(23 39 34 / 20%); }
+    .copy-dialog::backdrop { background: rgb(23 39 34 / 45%); }
+    .copy-dialog .error { color: #a2382d; }
     .morse-symbols { font: 700 1.4rem/1.5 monospace; letter-spacing: .25em; }
     .morse-word { display: inline-block; max-width: 100%; margin: 0 .6em .35em 0; padding: .2em .4em; border: 1px solid #aebdb3; border-radius: 8px; background: #e4eee8; vertical-align: middle; }
     .morse-letter { display: inline-block; padding: 0 .25em; border-radius: 5px; background: #fff1d2; color: #593e11; }
@@ -146,8 +153,18 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
       <p class="hint">Letters A–Z, numbers and common punctuation.</p>
       <details id="message-code" class="message-code" open>
         <summary>Morse code</summary>
-        <div id="encoded" class="morse" aria-label="Morse code"></div>
+        <div class="encoded-wrap">
+          <div id="encoded" class="morse encoded-output" aria-label="Morse code"></div>
+          <button id="copy-code" class="secondary copy-code" type="button" aria-label="Copy Morse code as text and image" title="Copy Morse code as text and image">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"></rect><path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3"></path></svg>
+          </button>
+        </div>
       </details>
+      <dialog id="copy-dialog" class="copy-dialog" aria-labelledby="copy-dialog-title" aria-describedby="copy-dialog-message">
+        <h3 id="copy-dialog-title"></h3>
+        <p id="copy-dialog-message"></p>
+        <form method="dialog"><button type="submit" autofocus>OK</button></form>
+      </dialog>
       <div class="options">
         <label><input id="longer-pauses" type="checkbox"> Longer pauses between letters and words</label>
         <label for="pause-factor">Pause length
@@ -423,26 +440,117 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
       updateStorageStatus();
     }
 
+    function makeCodeWords(code) {
+      return code.split(' / ').map(wordCode => {
+        const word = document.createElement('span');
+        word.className = 'morse-word';
+        wordCode.split(' ').forEach((letterCode, letterIndex) => {
+          if (letterIndex) word.append('   ');
+          const letter = morseSpan(letterCode);
+          letter.classList.add('morse-letter');
+          word.append(letter);
+        });
+        return word;
+      });
+    }
+
     function updateMessage() {
       if (playback && playback.feedbackId === 'play-status') stopPlayback('Stopped.');
       const result = encode($('message').value);
       if (result.code) {
-        const words = result.code.split(' / ').map(wordCode => {
-          const word = document.createElement('span');
-          word.className = 'morse-word';
-          wordCode.split(' ').forEach((letterCode, letterIndex) => {
-            if (letterIndex) word.append('   ');
-            const letter = morseSpan(letterCode);
-            letter.classList.add('morse-letter');
-            word.append(letter);
-          });
-          return word;
-        });
-        $('encoded').replaceChildren(...words);
+        $('encoded').replaceChildren(...makeCodeWords(result.code));
       } else {
         $('encoded').textContent = 'Your Morse code appears here.';
       }
       setStatus('play-status', result.unsupported.length ? `Unsupported characters: ${result.unsupported.join(' ')}` : '', result.unsupported.length > 0);
+    }
+
+    function showCopyDialog(message, error = false) {
+      $('copy-dialog-title').textContent = error ? 'Copy failed' : 'Copied';
+      $('copy-dialog-title').classList.toggle('error', error);
+      $('copy-dialog-message').textContent = message;
+      $('copy-dialog').showModal();
+    }
+
+    function codeImage(code) {
+      const preview = document.createElement('div');
+      preview.className = 'morse encoded-output';
+      preview.style.cssText = `position: fixed; left: -10000px; top: 0; width: ${$('message-code').clientWidth}px; margin: 0;`;
+      preview.append(...makeCodeWords(code));
+      document.body.append(preview);
+      try {
+        const bounds = preview.getBoundingClientRect();
+        const scale = Math.min(window.devicePixelRatio || 1, 2);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.ceil(bounds.width * scale);
+        canvas.height = Math.ceil(bounds.height * scale);
+        const context = canvas.getContext('2d');
+        if (!context || !canvas.width || !canvas.height) throw new Error('Image rendering is unavailable');
+        context.scale(scale, scale);
+        function box(element) {
+          const rect = element.getBoundingClientRect();
+          const style = getComputedStyle(element);
+          const x = rect.left - bounds.left, y = rect.top - bounds.top;
+          const radius = Math.min(parseFloat(style.borderRadius) || 0, rect.width / 2, rect.height / 2);
+          context.beginPath();
+          context.roundRect(x, y, rect.width, rect.height, radius);
+          context.fillStyle = style.backgroundColor;
+          context.fill();
+          if (parseFloat(style.borderTopWidth)) {
+            context.strokeStyle = style.borderTopColor;
+            context.lineWidth = parseFloat(style.borderTopWidth);
+            context.stroke();
+          }
+          return { rect, style, x, y };
+        }
+        box(preview);
+        for (const word of preview.children) {
+          box(word);
+          for (const letter of word.children) {
+            const { rect, style, x, y } = box(letter);
+            context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+            context.fillStyle = style.color;
+            context.textBaseline = 'middle';
+            let textX = x + parseFloat(style.paddingLeft);
+            const spacing = parseFloat(style.letterSpacing) || 0;
+            for (const symbol of letter.textContent) {
+              context.fillText(symbol, textX, y + rect.height / 2);
+              textX += context.measureText(symbol).width + spacing;
+            }
+          }
+        }
+        return new Promise((resolve, reject) => canvas.toBlob(blob => {
+          if (blob) resolve(blob);
+          else reject(new Error('Could not create the image'));
+        }, 'image/png'));
+      } finally {
+        preview.remove();
+      }
+    }
+
+    async function copyCode() {
+      const message = $('message').value;
+      const result = encode(message);
+      if (!result.code) { showCopyDialog('Enter a message first.', true); return; }
+      if (result.unsupported.length) {
+        showCopyDialog(`Unsupported characters: ${result.unsupported.join(' ')}`, true);
+        return;
+      }
+      if (!navigator.clipboard || !navigator.clipboard.write || !window.ClipboardItem) {
+        showCopyDialog('Copying text and images requires a supported browser and a secure context (HTTPS, localhost, or a local file).', true);
+        return;
+      }
+      try {
+        const item = new ClipboardItem({
+          'text/plain': new Blob([result.code], { type: 'text/plain' }),
+          'image/png': codeImage(result.code)
+        });
+        await navigator.clipboard.write([item]);
+      } catch (error) {
+        showCopyDialog(`Could not copy text and image: ${error.message}`, true);
+        return;
+      }
+      showCopyDialog($('message').value === message ? 'Morse code copied as text and image.' : 'Previous message copied as text and image.');
     }
 
     function renderPlaying(text) {
@@ -1085,6 +1193,13 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
     }
 
     $('message').addEventListener('input', updateMessage);
+    $('copy-code').addEventListener('click', copyCode);
+    $('copy-dialog').addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        $('copy-dialog').close();
+      }
+    });
     $('message').addEventListener('scroll', () => { $('message-highlight').scrollTop = $('message').scrollTop; });
     $('wpm').addEventListener('input', () => {
       $('speed').textContent = $('wpm').value;
@@ -1175,7 +1290,7 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
     document.addEventListener('keydown', event => {
       if (event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
       const target = event.target;
-      if (target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+      if (target.closest('input, textarea, select, dialog[open], [contenteditable]:not([contenteditable="false"])')) return;
       if (!listeningCharacter || listeningLocked) return;
       const guess = event.key.toUpperCase();
       if (!/^[A-Z0-9]$/.test(guess)) return;
