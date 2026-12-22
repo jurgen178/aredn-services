@@ -48,14 +48,18 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
     textarea:focus-visible, input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible { outline: 3px solid #c55b36; outline-offset: 2px; }
     .morse { min-height: 52px; margin: 8px 0 16px; padding: 12px; border-radius: 7px; background: #f3f7f3; overflow-wrap: anywhere; white-space: pre-wrap; }
     .message-code { margin: 8px 0 16px; }
+    .code-size { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 8px; }
+    .code-size button { width: 44px; padding: 9px; }
+    .code-size span { min-width: 3.5em; text-align: center; }
     .encoded-wrap { position: relative; margin: 8px 0 16px; }
-    .encoded-output { min-height: 60px; margin: 0; padding-right: 64px; }
+    .encoded-output { min-height: 60px; margin: 0; padding-right: 64px; font-size: var(--morse-size, 100%); }
     .copy-code { position: absolute; top: 8px; right: 8px; display: inline-flex; align-items: center; justify-content: center; width: 44px; padding: 9px; }
     .copy-code svg { width: 18px; height: 18px; }
     .copy-dialog { max-width: min(420px, calc(100% - 32px)); padding: 22px; border: 1px solid #d7ded7; border-radius: 14px; color: #172722; background: #fff; box-shadow: 0 8px 24px rgb(23 39 34 / 20%); }
     .copy-dialog::backdrop { background: rgb(23 39 34 / 45%); }
     .copy-dialog .error { color: #a2382d; }
     .morse-symbols { font: 700 1.4rem/1.5 monospace; letter-spacing: .25em; }
+    .encoded-output .morse-symbols { font-size: 1.4em; }
     .morse-word { display: inline-block; max-width: 100%; margin: 0 .6em .35em 0; padding: .2em .4em; border: 1px solid #aebdb3; border-radius: 8px; background: #e4eee8; vertical-align: middle; }
     .morse-letter { display: inline-block; padding: 0 .25em; border-radius: 5px; background: #fff1d2; color: #593e11; }
     .morse-pattern { display: inline-block; padding: 0 .25em; border-radius: 5px; background: #fff1d2; color: #593e11; font-size: 1.2rem; letter-spacing: .2em; white-space: nowrap; vertical-align: middle; }
@@ -153,6 +157,11 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
       <p class="hint">Letters A–Z, numbers and common punctuation.</p>
       <details id="message-code" class="message-code" open>
         <summary>Morse code</summary>
+        <div class="code-size" role="group" aria-label="Morse code size">
+          <button id="code-smaller" class="secondary" type="button" aria-label="Decrease Morse code size">−</button>
+          <span><output id="code-size">100</output>%</span>
+          <button id="code-larger" class="secondary" type="button" aria-label="Increase Morse code size">+</button>
+        </div>
         <div class="encoded-wrap">
           <div id="encoded" class="morse encoded-output" aria-label="Morse code"></div>
           <button id="copy-code" class="secondary copy-code" type="button" aria-label="Copy Morse code as text and image" title="Copy Morse code as text and image">
@@ -381,6 +390,7 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
       'longer-pauses': { checkbox: true },
       'pause-factor': { values: ['2', '3', '4', '5', '6', '7', '8', '9', '10'] },
       'message-code': { booleanProperty: 'open' },
+      'code-size': { valid: value => /^(?:[5-9]0|1[0-5]0)$/.test(value) },
       'send-light': { checkbox: true },
       'listen-light': { checkbox: true },
       'show-pattern': { checkbox: true },
@@ -465,6 +475,13 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
       setStatus('play-status', result.unsupported.length ? `Unsupported characters: ${result.unsupported.join(' ')}` : '', result.unsupported.length > 0);
     }
 
+    function updateCodeSize() {
+      const size = Number($('code-size').value);
+      $('encoded').style.setProperty('--morse-size', `${size}%`);
+      $('code-smaller').disabled = size <= 50;
+      $('code-larger').disabled = size >= 150;
+    }
+
     function showCopyDialog(message, error = false) {
       $('copy-dialog-title').textContent = error ? 'Copy failed' : 'Copied';
       $('copy-dialog-title').classList.toggle('error', error);
@@ -476,6 +493,7 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
       const preview = document.createElement('div');
       preview.className = 'morse encoded-output';
       preview.style.cssText = `position: fixed; left: -10000px; top: 0; width: ${$('message-code').clientWidth}px; margin: 0;`;
+      preview.style.setProperty('--morse-size', `${$('code-size').value}%`);
       preview.append(...makeCodeWords(code));
       document.body.append(preview);
       try {
@@ -1193,6 +1211,13 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
     }
 
     $('message').addEventListener('input', updateMessage);
+    [['code-smaller', -10], ['code-larger', 10]].forEach(([id, change]) => {
+      $(id).addEventListener('click', () => {
+        $('code-size').value = String(Number($('code-size').value) + change);
+        updateCodeSize();
+        saveSetting('code-size');
+      });
+    });
     $('copy-code').addEventListener('click', copyCode);
     $('copy-dialog').addEventListener('keydown', event => {
       if (event.key === 'Escape') {
@@ -1442,6 +1467,7 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
       $('reference').append(item);
     });
     loadSettings();
+    updateCodeSize();
     $('pause-factor').disabled = !$('longer-pauses').checked;
     let messageCodeOpen = $('message-code').open;
     $('message-code').addEventListener('toggle', () => {
