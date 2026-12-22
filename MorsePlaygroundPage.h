@@ -152,7 +152,7 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
       <label for="message">Your message</label>
       <div id="message-input" class="message-input">
         <div id="message-highlight" class="message-highlight" aria-hidden="true" hidden></div>
-        <textarea id="message" maxlength="500" spellcheck="false">CQ CQ DE AREDN</textarea>
+        <textarea id="message" maxlength="1000" spellcheck="false">CQ CQ DE AREDN</textarea>
       </div>
       <p class="hint">Letters A–Z, numbers and common punctuation.</p>
       <details id="message-code" class="message-code" open>
