@@ -190,7 +190,7 @@ static const char MORSE_PLAYGROUND_PAGE[] PROGMEM = R"AREDN_MORSE(<!doctype html
           </select>
         </label>
       </div>
-      <p class="hint">Keeps dots and dashes at the selected speed. Changes apply when you send a message.</p>
+      <p class="hint">Keeps dots and dashes at the selected speed.</p>
       <div class="buttons">
         <button id="play" type="button">Send message</button>
         <button id="pause" type="button" class="secondary" disabled>Pause</button>
